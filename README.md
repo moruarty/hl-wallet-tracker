@@ -123,6 +123,9 @@ Access is gated by chat ID: commands only work in chats listed in `ALLOWED_CHAT_
 | `/untrack_binance <ID or label>` | Stop tracking a Binance trader in this chat. |
 | `/binance_positions [ID or label]` | A Binance trader's open positions: as shown by the trader, or rebuilt from their trades when they hide them. |
 | `/binance_delay` | How long Binance trades take to reach the bot: typical, 9 in 10, and slowest. |
+| `/mute <wallet or label> <ticker>` | Mute live alerts for a ticker from one tracked wallet or Binance trader (run `/mute` alone to list muted tickers). |
+| `/unmute <wallet or label> <ticker>` | Bring back live alerts for a previously muted ticker. |
+| `/filter [amount\|off]` | Hide live alerts smaller than a USD notional in this chat (e.g. `/filter 1000`, `/filter off`, or `/filter` to view). |
 | `/chatid` | Shows the chat's ID. Works in any chat so you can set up `ALLOWED_CHAT_IDS`. |
 | `/help` | Command list. |
 

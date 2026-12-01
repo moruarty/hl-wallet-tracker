@@ -5,6 +5,7 @@ import logging
 import re
 import secrets
 from collections import OrderedDict
+from decimal import Decimal, InvalidOperation
 
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Update
 from telegram.constants import ParseMode
@@ -15,8 +16,9 @@ from .binance import BinanceClient, BinanceError, BinancePoller, latency_summary
 from .config import Config
 from .engine import Engine, OrderEvent
 from .formatting import (
-    CoinNames, binance_link, format_binance_positions, format_binance_update, format_open_orders, format_order_details, format_positions,
-    format_update, short_addr, wallet_link,
+    CoinNames, binance_link, filter_binance_trades, filter_hl_events, format_binance_positions,
+    format_binance_update, format_open_orders, format_order_details, format_positions,
+    format_update, num, short_addr, wallet_link,
 )
 from .hyperliquid import InfoClient
 from .storage import Storage
@@ -42,6 +44,9 @@ HELP = (
     "/untrack_binance &lt;ID or label&gt; · stop tracking a Binance trader\n"
     "/binance_positions [ID or label] · a Binance trader's open positions\n"
     "/binance_delay · how long Binance trades take to show up\n"
+    "/mute &lt;wallet or label&gt; &lt;ticker&gt; · mute a ticker for one tracked wallet/trader (/mute to list)\n"
+    "/unmute &lt;wallet or label&gt; &lt;ticker&gt; · unmute a ticker\n"
+    "/filter [amount|off] · hide alerts below a USD value (e.g. /filter 1000)\n"
     "/chatid · show this chat's ID\n\n"
     "Hyperliquid: new/canceled/triggered orders (limits, take profits, stop losses) and fills, "
     "batched every few seconds.\n"
@@ -73,6 +78,7 @@ class TrackerBot:
             ("positions", self.cmd_positions), ("track_binance", self.cmd_track_binance),
             ("untrack_binance", self.cmd_untrack_binance), ("binance_delay", self.cmd_binance_delay),
             ("binance_positions", self.cmd_binance_positions),
+            ("mute", self.cmd_mute), ("unmute", self.cmd_unmute), ("filter", self.cmd_filter),
         ]:
             self.app.add_handler(CommandHandler(name, fn, filters=allowed))
         # /chatid works everywhere so you can find the ID to put in ALLOWED_CHAT_IDS.
@@ -99,6 +105,9 @@ class TrackerBot:
             BotCommand("untrack_binance", "Stop tracking a Binance trader: /untrack_binance <ID or label>"),
             BotCommand("binance_positions", "A Binance trader's open positions: /binance_positions [ID or label]"),
             BotCommand("binance_delay", "How long Binance trades take to show up"),
+            BotCommand("mute", "Mute a ticker: /mute <wallet or label> <ticker>"),
+            BotCommand("unmute", "Unmute a ticker: /unmute <wallet or label> <ticker>"),
+            BotCommand("filter", "Minimum alert size in USD: /filter <amount|off>"),
             BotCommand("chatid", "Show this chat's ID"),
             BotCommand("help", "Help"),
         ])
@@ -126,8 +135,13 @@ class TrackerBot:
         for w in self.storage.all():
             if w.address != address or w.chat_id not in self.cfg.allowed_chat_ids:
                 continue
-            pages = format_update(w.label, address, fills, orders, self.coin_names)
-            details = format_order_details(w.label, address, orders, self.coin_names)
+            muted = self.storage.muted_tickers(w.chat_id, address)
+            min_usd = self.storage.min_notional(w.chat_id)
+            chat_fills, chat_orders = filter_hl_events(fills, orders, self.coin_names, muted, min_usd)
+            if not chat_fills and not chat_orders:
+                continue
+            pages = format_update(w.label, address, chat_fills, chat_orders, self.coin_names)
+            details = format_order_details(w.label, address, chat_orders, self.coin_names)
             button = self._show_all_button(w.chat_id, details) if details else None
             for i, text in enumerate(pages):
                 await self._send(w.chat_id, text, reply_markup=button if i == len(pages) - 1 else None)
@@ -136,7 +150,12 @@ class TrackerBot:
         for t in self.storage.all_binance():
             if t.address != portfolio_id or t.chat_id not in self.cfg.allowed_chat_ids:
                 continue
-            for text in format_binance_update(t.label, portfolio_id, trades):
+            muted = self.storage.muted_tickers(t.chat_id, portfolio_id)
+            min_usd = self.storage.min_notional(t.chat_id)
+            chat_trades = filter_binance_trades(trades, muted, min_usd)
+            if not chat_trades:
+                continue
+            for text in format_binance_update(t.label, portfolio_id, chat_trades):
                 await self._send(t.chat_id, text)
 
     def _show_all_button(self, chat_id: int, pages: list[str]) -> InlineKeyboardMarkup:
@@ -239,22 +258,149 @@ class TrackerBot:
         await self._reply(update, f"Stopped tracking {names}.")
 
     async def cmd_list(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-        wallets = self.storage.list_for_chat(update.effective_chat.id)
-        traders = self.storage.binance_for_chat(update.effective_chat.id)
+        chat_id = update.effective_chat.id
+        wallets = self.storage.list_for_chat(chat_id)
+        traders = self.storage.binance_for_chat(chat_id)
         if not wallets and not traders:
             await self._reply(update, "Nothing tracked in this chat. Use /track &lt;wallet&gt; [label] or "
                                       "/track_binance &lt;name, ID or link&gt; [label].")
             return
+        muted_map = self.storage.all_muted_for_chat(chat_id)
         lines = []
         if wallets:
             lines.append(f"<b>Tracked wallets ({len(wallets)})</b>")
-            lines += [f"• {wallet_link(w.label, w.address)}\n  <code>{w.address}</code>" for w in wallets]
+            for w in wallets:
+                line = f"• {wallet_link(w.label, w.address)}\n  <code>{w.address}</code>"
+                if w.address in muted_map:
+                    tickers = ", ".join(f"<code>{html.escape(tk)}</code>" for tk in muted_map[w.address])
+                    line += f"\n  muted: {tickers}"
+                lines.append(line)
         if traders:
             if lines:
                 lines.append("")
             lines.append(f"<b>Binance traders ({len(traders)})</b>")
-            lines += [f"• {binance_link(t.label, t.address)}\n  <code>{t.address}</code>" for t in traders]
+            for t in traders:
+                line = f"• {binance_link(t.label, t.address)}\n  <code>{t.address}</code>"
+                if t.address in muted_map:
+                    tickers = ", ".join(f"<code>{html.escape(tk)}</code>" for tk in muted_map[t.address])
+                    line += f"\n  muted: {tickers}"
+                lines.append(line)
+        min_usd = self.storage.min_notional(chat_id)
+        if min_usd > 0:
+            lines += ["", f"Minimum alert size: <b>${num(min_usd, 2)}</b>"]
         await self._reply(update, "\n".join(lines))
+
+    def _matching_targets(self, chat_id: int, key: str) -> list[tuple[str, object]]:
+        """Tracked Hyperliquid wallets and Binance traders matching an address, ID, link or label."""
+        raw = key.strip()
+        low = raw.lower()
+        id_match = BINANCE_ID_RE.search(raw)
+        pid = id_match.group(1) if id_match else None
+        found = []
+        for w in self.storage.list_for_chat(chat_id):
+            if w.address == low or w.label.lower() == low:
+                found.append(("hl", w))
+        for t in self.storage.binance_for_chat(chat_id):
+            if t.address == raw or (pid and t.address == pid) or t.label.lower() == low:
+                found.append(("binance", t))
+        return found
+
+    async def cmd_mute(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        chat_id = update.effective_chat.id
+        if not ctx.args:
+            muted_map = self.storage.all_muted_for_chat(chat_id)
+            if not muted_map:
+                await self._reply(update, "No tickers muted in this chat.\nUsage: /mute &lt;wallet or label&gt; &lt;ticker&gt;")
+                return
+            labels = {w.address: w.label for w in self.storage.list_for_chat(chat_id)}
+            labels.update({t.address: f"{t.label} (Binance)" for t in self.storage.binance_for_chat(chat_id)})
+            lines = ["<b>Muted tickers</b>"]
+            for target, tickers in muted_map.items():
+                name = labels.get(target, target)
+                joined = ", ".join(f"<code>{html.escape(tk)}</code>" for tk in tickers)
+                lines.append(f"• <b>{html.escape(name)}</b>: {joined}")
+            await self._reply(update, "\n".join(lines))
+            return
+        if len(ctx.args) < 2:
+            await self._reply(update, "Usage: /mute &lt;wallet or label&gt; &lt;ticker&gt;")
+            return
+        ticker = ctx.args[-1].strip().upper()
+        target_key = " ".join(ctx.args[:-1]).strip()
+        matches = self._matching_targets(chat_id, target_key)
+        if not matches:
+            await self._reply(update, f"No tracked wallet or Binance trader in this chat matches <b>{html.escape(target_key)}</b>.")
+            return
+        added, already = [], []
+        for _, item in matches:
+            if self.storage.mute_ticker(chat_id, item.address, ticker):
+                added.append(item.label)
+            else:
+                already.append(item.label)
+        parts = []
+        if added:
+            names = ", ".join(f"<b>{html.escape(n)}</b>" for n in added)
+            parts.append(f"Muted <b>{html.escape(ticker)}</b> for {names}.")
+        if already:
+            names = ", ".join(f"<b>{html.escape(n)}</b>" for n in already)
+            parts.append(f"<b>{html.escape(ticker)}</b> is already muted for {names}.")
+        await self._reply(update, "\n".join(parts))
+
+    async def cmd_unmute(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        chat_id = update.effective_chat.id
+        if len(ctx.args) < 2:
+            await self._reply(update, "Usage: /unmute &lt;wallet or label&gt; &lt;ticker&gt;")
+            return
+        ticker = ctx.args[-1].strip().upper()
+        target_key = " ".join(ctx.args[:-1]).strip()
+        matches = self._matching_targets(chat_id, target_key)
+        if not matches:
+            await self._reply(update, f"No tracked wallet or Binance trader in this chat matches <b>{html.escape(target_key)}</b>.")
+            return
+        removed, missing = [], []
+        for _, item in matches:
+            if self.storage.unmute_ticker(chat_id, item.address, ticker):
+                removed.append(item.label)
+            else:
+                missing.append(item.label)
+        parts = []
+        if removed:
+            names = ", ".join(f"<b>{html.escape(n)}</b>" for n in removed)
+            parts.append(f"Unmuted <b>{html.escape(ticker)}</b> for {names}.")
+        if missing:
+            names = ", ".join(f"<b>{html.escape(n)}</b>" for n in missing)
+            parts.append(f"<b>{html.escape(ticker)}</b> isn't muted for {names}.")
+        await self._reply(update, "\n".join(parts))
+
+    async def cmd_filter(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        chat_id = update.effective_chat.id
+        if not ctx.args:
+            current = self.storage.min_notional(chat_id)
+            if current > 0:
+                await self._reply(update, f"Minimum alert size in this chat: <b>${num(current, 2)}</b>.\n"
+                                          "Use /filter 0 or /filter off to turn it off.")
+            else:
+                await self._reply(update, "No minimum alert size set in this chat.\n"
+                                          "Usage: /filter &lt;USD amount&gt; (e.g. /filter 1000)")
+            return
+        raw = " ".join(ctx.args).strip().lower()
+        if raw in ("off", "none", "clear", "disable"):
+            self.storage.set_min_notional(chat_id, Decimal(0))
+            await self._reply(update, "Minimum alert size filter turned off.")
+            return
+        cleaned = raw.replace(",", "").replace("$", "").strip()
+        try:
+            amount = Decimal(cleaned)
+        except InvalidOperation:
+            await self._reply(update, "Enter a USD number like <code>/filter 1000</code>, or <code>/filter off</code>.")
+            return
+        if not amount.is_finite() or amount < 0:
+            await self._reply(update, "Minimum alert size must be 0 or greater.")
+            return
+        self.storage.set_min_notional(chat_id, amount)
+        if amount == 0:
+            await self._reply(update, "Minimum alert size filter turned off.")
+        else:
+            await self._reply(update, f"Filtering alerts below <b>${num(amount, 2)}</b> in this chat.")
 
     async def _find_binance_trader(self, update: Update, args: list[str]) -> tuple[str, str, str] | None:
         """(portfolio ID, nickname, label) for a name, ID or link. Replies and returns None if there's no match."""

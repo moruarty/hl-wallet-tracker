@@ -5,7 +5,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, localcontext
 
-from .binance import PROFILE_URL as BINANCE_PROFILE_URL, direction as binance_direction
+from .binance import PROFILE_URL as BINANCE_PROFILE_URL, base_asset, direction as binance_direction
 from .engine import OrderEvent
 
 ADDRESS_URL = "https://hypurrscan.io/address/{}"
@@ -435,3 +435,80 @@ def format_open_orders(
         text = format_group(item, coin_name) if isinstance(item, OrderGroup) else format_order(item, coin_name)
         lines.append(text.replace("📝 New ", "• ", 1))
     return split_message(lines)
+
+
+def is_hl_coin_muted(coin: str, coin_name, muted: set[str]) -> bool:
+    if not muted:
+        return False
+    raw = coin.upper()
+    resolved = coin_name(coin).upper()
+    candidates = {raw, resolved}
+    if "/" in resolved:
+        candidates.add(resolved.split("/", 1)[0])
+    return bool(candidates & muted)
+
+
+def is_binance_ticker_muted(trade: dict, muted: set[str]) -> bool:
+    if not muted:
+        return False
+    base = (trade.get("base") or "").upper()
+    symbol = (trade.get("symbol") or "").upper()
+    return base in muted or symbol in muted or any(base_asset(m) == base for m in muted)
+
+
+def order_notional(e: OrderEvent) -> Decimal | None:
+    """USD notional of an order event, or None when size is 0 (e.g. a position TP/SL)."""
+    try:
+        sz = Decimal(str(_event_size(e) or 0))
+    except InvalidOperation:
+        return None
+    if sz == 0:
+        return None
+    info = e.info or {}
+    trigger_px = info.get("triggerPx") if info.get("isTrigger") else None
+    try:
+        px = (Decimal(str(trigger_px)) if trigger_px and Decimal(str(trigger_px)) > 0
+              else Decimal(str(e.order.get("limitPx") or 0)))
+    except InvalidOperation:
+        return None
+    return sz * px
+
+
+def filter_hl_events(
+    fills: list[dict], orders: list[OrderEvent], coin_name, muted: set[str], min_notional: Decimal
+) -> tuple[list[dict], list[OrderEvent]]:
+    """Drop muted coins and alerts smaller than `min_notional` (checked on aggregated fills and scaled groups)."""
+    if muted:
+        fills = [f for f in fills if not is_hl_coin_muted(f["coin"], coin_name, muted)]
+        orders = [e for e in orders if not is_hl_coin_muted(e.order["coin"], coin_name, muted)]
+    if min_notional > 0:
+        if fills:
+            totals: dict[tuple, Decimal] = defaultdict(Decimal)
+            for f in fills:
+                totals[(f["coin"], f["oid"], f["dir"])] += Decimal(f["sz"]) * Decimal(f["px"])
+            fills = [f for f in fills if totals[(f["coin"], f["oid"], f["dir"])] >= min_notional]
+        if orders:
+            kept: list[OrderEvent] = []
+            for item in group_orders(orders):
+                if isinstance(item, OrderGroup):
+                    total = sum((order_notional(e) or Decimal(0)) for e in item.events)
+                    if total >= min_notional:
+                        kept.extend(item.events)
+                else:
+                    n = order_notional(item)
+                    if n is None or n >= min_notional:
+                        kept.append(item)
+            orders = kept
+    return fills, orders
+
+
+def filter_binance_trades(trades: list[dict], muted: set[str], min_notional: Decimal) -> list[dict]:
+    """Drop muted tickers and trades smaller than `min_notional`."""
+    out = []
+    for t in trades:
+        if is_binance_ticker_muted(t, muted):
+            continue
+        if min_notional > 0 and t["qty"] * t["price"] < min_notional:
+            continue
+        out.append(t)
+    return out

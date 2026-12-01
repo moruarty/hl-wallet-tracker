@@ -2,6 +2,7 @@
 import os
 import sqlite3
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 
 
 @dataclass(frozen=True)
@@ -38,6 +39,21 @@ class Storage:
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS binance_cursor (portfolio_id TEXT PRIMARY KEY, last_ms INTEGER NOT NULL)"
         )
+        self._db.execute(
+            """CREATE TABLE IF NOT EXISTS muted_tickers (
+                chat_id INTEGER NOT NULL,
+                target TEXT NOT NULL,
+                ticker TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (chat_id, target, ticker)
+            )"""
+        )
+        self._db.execute(
+            """CREATE TABLE IF NOT EXISTS chat_settings (
+                chat_id INTEGER PRIMARY KEY,
+                min_notional TEXT NOT NULL DEFAULT '0'
+            )"""
+        )
         self._db.commit()
 
     # ---- Binance lead traders ------------------------------------------------
@@ -63,6 +79,7 @@ class Storage:
         ).fetchall()
         for row in rows:
             self._db.execute("DELETE FROM binance_tracked WHERE chat_id=? AND portfolio_id=?", (chat_id, row[1]))
+            self._db.execute("DELETE FROM muted_tickers WHERE chat_id=? AND target=?", (chat_id, row[1]))
         self._db.commit()
         return [TrackedWallet(*r) for r in rows]
 
@@ -127,6 +144,7 @@ class Storage:
         removed = [TrackedWallet(*r) for r in rows]
         for w in removed:
             self._db.execute("DELETE FROM tracked WHERE chat_id=? AND address=?", (chat_id, w.address))
+            self._db.execute("DELETE FROM muted_tickers WHERE chat_id=? AND target=?", (chat_id, w.address))
         self._db.commit()
         return removed
 
@@ -145,3 +163,63 @@ class Storage:
             "SELECT 1 FROM tracked WHERE chat_id=? AND lower(label)=lower(?) AND address<>?",
             (chat_id, label, except_address),
         ).fetchone() is not None
+
+    # ---- Muted tickers & alert filters ---------------------------------------
+    def mute_ticker(self, chat_id: int, target: str, ticker: str) -> bool:
+        """Mute a ticker for a wallet or Binance trader in this chat. Returns True if newly added."""
+        key = ticker.strip().upper()
+        cur = self._db.execute(
+            "INSERT OR IGNORE INTO muted_tickers(chat_id, target, ticker) VALUES(?,?,?)",
+            (chat_id, target, key),
+        )
+        self._db.commit()
+        return cur.rowcount > 0
+
+    def unmute_ticker(self, chat_id: int, target: str, ticker: str) -> bool:
+        """Unmute a ticker for a wallet or Binance trader in this chat. Returns True if removed."""
+        key = ticker.strip().upper()
+        cur = self._db.execute(
+            "DELETE FROM muted_tickers WHERE chat_id=? AND target=? AND ticker=?",
+            (chat_id, target, key),
+        )
+        self._db.commit()
+        return cur.rowcount > 0
+
+    def muted_tickers(self, chat_id: int, target: str) -> set[str]:
+        rows = self._db.execute(
+            "SELECT ticker FROM muted_tickers WHERE chat_id=? AND target=?",
+            (chat_id, target),
+        ).fetchall()
+        return {r[0] for r in rows}
+
+    def all_muted_for_chat(self, chat_id: int) -> dict[str, list[str]]:
+        rows = self._db.execute(
+            "SELECT target, ticker FROM muted_tickers WHERE chat_id=? ORDER BY ticker",
+            (chat_id,),
+        ).fetchall()
+        out: dict[str, list[str]] = {}
+        for target, ticker in rows:
+            out.setdefault(target, []).append(ticker)
+        return out
+
+    def min_notional(self, chat_id: int) -> Decimal:
+        row = self._db.execute(
+            "SELECT min_notional FROM chat_settings WHERE chat_id=?",
+            (chat_id,),
+        ).fetchone()
+        if not row:
+            return Decimal(0)
+        try:
+            val = Decimal(row[0])
+            return val if val > 0 else Decimal(0)
+        except InvalidOperation:
+            return Decimal(0)
+
+    def set_min_notional(self, chat_id: int, amount: Decimal) -> None:
+        val = str(amount) if amount > 0 else "0"
+        self._db.execute(
+            "INSERT INTO chat_settings(chat_id, min_notional) VALUES(?,?) "
+            "ON CONFLICT(chat_id) DO UPDATE SET min_notional=excluded.min_notional",
+            (chat_id, val),
+        )
+        self._db.commit()
