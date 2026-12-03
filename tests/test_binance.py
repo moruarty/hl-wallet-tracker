@@ -87,6 +87,44 @@ def test_more_of_an_order_filling_reports_only_the_extra(tmp_path):
     assert t["qty"] == Decimal(3) and t["pnl"] == Decimal(30) and t["more"]
 
 
+def test_old_resting_limit_order_is_not_re_alerted_after_order_time_expires(tmp_path):
+    """A limit order placed >48h ago that fills recently must be alerted once, not spammed every poll."""
+    hour = 3600 * 1000
+    # Order placed 50h ago, filled 13h ago (matches the real ANTUSDT limit order).
+    old_limit = dict(
+        trade(NOW - 13 * hour, symbol="ANTUSDT", side="SELL", pos="SHORT", qty="870.32", price="114.9", kind="LIMIT"),
+        orderTime=NOW - 50 * hour,
+    )
+    poller, client, _, sent = make_poller(tmp_path, [])
+    poll(poller, NOW - 14 * hour)
+    client.list = [old_limit]
+    # First seen shortly after fill (orderTime is 37h old): alerted once.
+    poll(poller, NOW - 13 * hour + 10_000)
+    assert len(sent) == 1
+    # Later, orderTime is >48h old while orderUpdateTime is still within the 24h lookback window.
+    poll(poller, NOW)
+    poll(poller, NOW + 15_000)
+    poll(poller, NOW + 30_000)
+    assert len(sent) == 1
+    # Once it ages past FORGET_AFTER_MS from orderUpdateTime and is no longer returned, it is pruned.
+    client.list = []
+    poll(poller, NOW - 13 * hour + binance.FORGET_AFTER_MS + 1_000)
+    assert poller._seen[PID] == {}
+
+
+def test_old_resting_limit_order_loaded_on_startup_is_not_spammed(tmp_path):
+    hour = 3600 * 1000
+    old_limit = dict(
+        trade(NOW - 13 * hour, symbol="ANTUSDT", side="SELL", pos="SHORT", qty="870.32", price="114.9", kind="LIMIT"),
+        orderTime=NOW - 50 * hour,
+    )
+    poller, _, _, sent = make_poller(tmp_path, [old_limit])
+    poll(poller, NOW)
+    poll(poller, NOW + 15_000)
+    poll(poller, NOW + 30_000)
+    assert sent == []
+
+
 def test_trades_made_while_the_bot_was_down_are_reported_after_a_restart(tmp_path):
     poller, client, storage, sent = make_poller(tmp_path, [trade(NOW - 60_000)])
     poll(poller)
@@ -273,6 +311,13 @@ def test_position_older_than_the_trades_read_is_listed_with_an_unknown_size():
 def test_nothing_open_when_everything_closed():
     trades = [trade(1, qty="2"), trade(2, side="SELL", qty="2")]
     assert rebuild_positions(trades, [closed("BTCUSDT", "Long", 2)]) == []
+
+
+def test_resting_limit_placed_before_last_close_still_rebuilds_open_position():
+    # Limit order placed at t=100, previous short closed at t=150, limit order filled at t=200.
+    resting = dict(trade(200, side="SELL", pos="SHORT", qty="4", price="50", kind="LIMIT"), orderTime=100)
+    (p,) = rebuild_positions([resting], [closed("BTCUSDT", "Short", 150)])
+    assert not p["long"] and p["qty"] == 4 and p["entry"] == 50 and p["opened"] == 200
 
 
 def test_shown_positions_keep_mark_and_pnl():

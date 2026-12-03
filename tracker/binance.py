@@ -126,8 +126,8 @@ class BinancePoller:
         self._interval = interval
         self._latency_path = latency_path
         self._traders: set[str] = set()
-        # Per trader: trade key -> (filled size, PnL) as last seen. Missing means not loaded yet.
-        self._seen: dict[str, dict[tuple, tuple[Decimal, Decimal]]] = {}
+        # Per trader: trade key -> (filled size, PnL, last update ms) as last seen. Missing means not loaded yet.
+        self._seen: dict[str, dict[tuple, tuple[Decimal, Decimal, int]]] = {}
         self._task: asyncio.Task | None = None
 
     def sync(self, portfolio_ids: set[str]) -> None:
@@ -191,17 +191,24 @@ class BinancePoller:
                 self._storage.set_binance_cursor(pid, now)  # so a trade made during a restart isn't lost
             seen = self._seen[pid] = {}
             for t in raw:
-                seen[trade_key(t)] = (dec(t["executedQty"]), dec(t["totalPnl"]))
+                seen[trade_key(t)] = (dec(t["executedQty"]), dec(t["totalPnl"]), t["orderUpdateTime"])
                 if cursor is not None and t["orderUpdateTime"] > cursor:
                     new.append(self._trade(t, dec(t["executedQty"]), dec(t["totalPnl"]), now, missed=True))
         else:
             for t in sorted(raw, key=lambda t: t["orderUpdateTime"]):
-                key, qty, pnl = trade_key(t), dec(t["executedQty"]), dec(t["totalPnl"])
-                old_qty, old_pnl = seen.get(key, (Decimal(0), Decimal(0)))
+                key, qty, pnl, updated = (
+                    trade_key(t), dec(t["executedQty"]), dec(t["totalPnl"]), t["orderUpdateTime"],
+                )
+                old_qty, old_pnl, old_updated = seen.get(key, (Decimal(0), Decimal(0), 0))
                 if qty > old_qty:  # a new trade, or more of an order filled since the last check
                     new.append(self._trade(t, qty - old_qty, pnl - old_pnl, now, more=old_qty > 0))
-                    seen[key] = (qty, pnl)
-        for key in [k for k in seen if k[3] < now - FORGET_AFTER_MS]:
+                    seen[key] = (qty, pnl, max(updated, old_updated))
+                elif key in seen and updated > old_updated:
+                    seen[key] = (old_qty, old_pnl, updated)
+        # Prune by last fill time (not orderTime, which can be days old on resting limit orders),
+        # and never drop a trade that Binance is still returning in the current window.
+        present = {trade_key(t) for t in raw}
+        for key in [k for k, (_, _, updated) in seen.items() if k not in present and updated < now - FORGET_AFTER_MS]:
             del seen[key]
         if raw:
             self._storage.set_binance_cursor(pid, max(t["orderUpdateTime"] for t in raw))
@@ -306,7 +313,8 @@ def rebuild_positions(trades: list[dict], history: list[dict]) -> list[dict]:
     # Per (symbol, LONG/SHORT/BOTH): signed size, cost of what's open, when it opened, and whether
     # it closed more than the trades opened, which means it started before them.
     books: dict[tuple, dict] = {}
-    for t in sorted(trades, key=lambda t: t["orderTime"]):
+    for t in sorted(trades, key=lambda t: t["orderUpdateTime"]):
+        fill_time = t["orderUpdateTime"]
         side, symbol = t["positionSide"], t["symbol"]
         if side == "BOTH":  # one-way mode: buys and sells move one position between long and short
             start = max(last_end.get((symbol, "LONG"), 0), last_end.get((symbol, "SHORT"), 0))
@@ -315,13 +323,13 @@ def rebuild_positions(trades: list[dict], history: list[dict]) -> list[dict]:
             start = last_end.get((symbol, side), 0)
             opening = (t["side"] == "BUY") == (side == "LONG")
             delta = dec(t["executedQty"]) * (1 if opening else -1)
-        if t["orderTime"] <= start:
+        if fill_time <= start:
             continue
         book = books.setdefault((symbol, side), {"size": Decimal(0), "cost": Decimal(0), "opened": None, "early": False})
         price, size = dec(t["avgPrice"]), book["size"]
         if size == 0 or (size > 0) == (delta > 0):
             book["cost"] += abs(delta) * price
-            book["opened"] = book["opened"] or t["orderTime"]
+            book["opened"] = book["opened"] or fill_time
             book["size"] = size + delta
         elif abs(delta) <= abs(size):
             book["cost"] *= (abs(size) - abs(delta)) / abs(size)
@@ -331,7 +339,7 @@ def rebuild_positions(trades: list[dict], history: list[dict]) -> list[dict]:
         else:  # flipped through zero; what's left over opens the other way at this price
             book["size"] = size + delta
             book["cost"] = abs(book["size"]) * price
-            book["opened"] = t["orderTime"]
+            book["opened"] = fill_time
         if side != "BOTH" and book["size"] < 0:
             book["early"] = True
 
