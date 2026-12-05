@@ -1,6 +1,7 @@
 """Telegram commands and wiring between Telegram, storage and the engine."""
 import asyncio
 import html
+import inspect
 import logging
 import re
 import secrets
@@ -72,6 +73,7 @@ class TrackerBot:
             .build()
         )
         allowed = filters.Chat(chat_id=list(cfg.allowed_chat_ids))
+        non_blocking = {"orders", "positions", "track_binance", "binance_positions"}
         for name, fn in [
             ("start", self.cmd_help), ("help", self.cmd_help), ("track", self.cmd_track),
             ("untrack", self.cmd_untrack), ("listwallets", self.cmd_list), ("orders", self.cmd_orders),
@@ -80,7 +82,7 @@ class TrackerBot:
             ("binance_positions", self.cmd_binance_positions),
             ("mute", self.cmd_mute), ("unmute", self.cmd_unmute), ("filter", self.cmd_filter),
         ]:
-            self.app.add_handler(CommandHandler(name, fn, filters=allowed))
+            self.app.add_handler(CommandHandler(name, fn, filters=allowed, block=name not in non_blocking))
         # /chatid works everywhere so you can find the ID to put in ALLOWED_CHAT_IDS.
         self.app.add_handler(CommandHandler("chatid", self.cmd_chatid))
         # block=False: a long list shouldn't hold up commands while it sends.
@@ -207,11 +209,34 @@ class TrackerBot:
                 await asyncio.sleep(1)
 
     # ---- commands --------------------------------------------------------
-    async def _reply(self, update: Update, text: str, reply_markup=None) -> None:
-        await update.effective_message.reply_text(
+    async def _reply(self, update: Update, text: str, reply_markup=None):
+        return await update.effective_message.reply_text(
             text, parse_mode=ParseMode.HTML, link_preview_options=LinkPreviewOptions(is_disabled=True),
             reply_markup=reply_markup,
         )
+
+    @staticmethod
+    async def _edit_status(msg, text: str) -> None:
+        edit = getattr(msg, "edit_text", None)
+        if not inspect.iscoroutinefunction(edit):
+            return
+        try:
+            await edit(
+                text, parse_mode=ParseMode.HTML,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+        except TelegramError:
+            pass
+
+    @staticmethod
+    async def _delete_status(msg) -> None:
+        delete = getattr(msg, "delete", None)
+        if not inspect.iscoroutinefunction(delete):
+            return
+        try:
+            await delete()
+        except TelegramError:
+            pass
 
     async def cmd_help(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await self._reply(update, HELP)
@@ -489,17 +514,36 @@ class TrackerBot:
             await self._reply(update, "No Binance trader in this chat matches that." if key else
                               "No Binance traders tracked in this chat. Use /track_binance first.")
             return
-        for t in traders:
-            try:
-                show = bool((await self.binance.detail(t.address)).get("positionShow"))
-                positions, how = await load_positions(self.binance, t.address, show)
-            except Exception:
-                log.exception("Loading Binance positions failed")
-                await self._reply(update, f"Couldn't load positions for {html.escape(t.label)} right now. "
-                                          "Binance may be busy; try again in a minute.")
-                continue
-            for text in format_binance_positions(t.label, t.address, positions, how, now_ms()):
-                await self._reply(update, text)
+        first_name = html.escape(traders[0].label)
+        initial = (f"⏳ Loading Binance positions for <b>{first_name}</b>…"
+                   if len(traders) == 1
+                   else f"⏳ Loading Binance positions for <b>{first_name}</b> (1/{len(traders)})…")
+        status_msg = await self._reply(update, initial)
+        try:
+            for i, t in enumerate(traders, 1):
+                name = html.escape(t.label)
+                prefix = f" ({i}/{len(traders)})" if len(traders) > 1 else ""
+                if i > 1:
+                    await self._edit_status(status_msg, f"⏳ Loading Binance positions for <b>{name}</b>{prefix}…")
+
+                async def on_progress(step: str, _name: str = name, _prefix: str = prefix) -> None:
+                    await self._edit_status(
+                        status_msg,
+                        f"⏳ Rebuilding hidden positions for <b>{_name}</b>{_prefix} · {html.escape(step)}…",
+                    )
+
+                try:
+                    show = bool((await self.binance.detail(t.address)).get("positionShow"))
+                    positions, how = await load_positions(self.binance, t.address, show, on_progress=on_progress)
+                except Exception:
+                    log.exception("Loading Binance positions failed")
+                    await self._reply(update, f"Couldn't load positions for {name} right now. "
+                                              "Binance may be busy; try again in a minute.")
+                    continue
+                for text in format_binance_positions(t.label, t.address, positions, how, now_ms()):
+                    await self._reply(update, text)
+        finally:
+            await self._delete_status(status_msg)
 
     async def cmd_binance_delay(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         stats = latency_summary()

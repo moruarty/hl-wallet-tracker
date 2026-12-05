@@ -349,7 +349,52 @@ def test_positions_command(tmp_path):
     bot.storage.track_binance(ALLOWED, PID, "eagle")
     with patch("tracker.bot.load_positions", AsyncMock(return_value=([], {"shown": False, "cut_off": False}))) as load:
         assert "No open positions" in run(bot, bot.cmd_binance_positions, "EAGLE")
-    load.assert_awaited_once_with(bot.binance, PID, False)
+    load.assert_awaited_once()
+    assert load.await_args.args == (bot.binance, PID, False)
+    assert callable(load.await_args.kwargs.get("on_progress"))
     assert "matches" in run(bot, bot.cmd_binance_positions, "nobody")
     with patch("tracker.bot.load_positions", AsyncMock(side_effect=BinanceError("busy"))):
         assert "Couldn't load positions for eagle" in run(bot, bot.cmd_binance_positions)
+
+
+def test_positions_command_shows_progress_and_cleans_up_status(tmp_path):
+    from telegram.ext import CommandHandler
+
+    bot = binance_bot(tmp_path)
+    bp_handlers = [h for h in bot.app.handlers[0] if isinstance(h, CommandHandler) and "binance_positions" in h.commands]
+    assert len(bp_handlers) == 1 and bp_handlers[0].block is False
+
+    status_msg = SimpleNamespace(edit_text=AsyncMock(), delete=AsyncMock())
+    bot._reply = AsyncMock(return_value=status_msg)
+    bot.storage.track_binance(ALLOWED, PID, "eagle")
+
+    async def fake_load(client, pid, show, on_progress=None):
+        assert on_progress is not None
+        await on_progress("reading position history")
+        await on_progress("reading trades (page 5/30)")
+        return [], {"shown": False, "cut_off": False}
+
+    with patch("tracker.bot.load_positions", fake_load):
+        run(bot, bot.cmd_binance_positions, "eagle")
+
+    replies = [c.args[1] for c in bot._reply.await_args_list]
+    assert replies[0].startswith("⏳ Loading Binance positions for <b>eagle</b>")
+    assert "No open positions" in replies[-1]
+    edits = [c.args[0] for c in status_msg.edit_text.await_args_list]
+    assert any("reading position history" in e for e in edits)
+    assert any("reading trades (page 5/30)" in e for e in edits)
+    status_msg.delete.assert_awaited_once()
+
+
+def test_load_positions_reports_progress_for_hidden_positions():
+    steps = []
+
+    async def on_progress(step):
+        steps.append(step)
+
+    client = SimpleNamespace(
+        position_history=AsyncMock(return_value=[]),
+        trades=AsyncMock(return_value=[]),
+    )
+    asyncio.run(binance.load_positions(client, PID, False, on_progress=on_progress))
+    assert steps == ["reading position history", f"reading trades (page 1/{binance.REBUILD_MAX_PAGES})"]

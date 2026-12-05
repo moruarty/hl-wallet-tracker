@@ -372,10 +372,15 @@ async def _retry(call, *args, attempts: int = 4, wait: float = 2.0):
             await asyncio.sleep(wait * (attempt + 1))
 
 
-async def load_positions(client: BinanceClient, portfolio_id: str, show: bool) -> tuple[list[dict], dict]:
+async def load_positions(
+    client: BinanceClient, portfolio_id: str, show: bool,
+    on_progress: Callable[[str], Awaitable[None]] | None = None,
+) -> tuple[list[dict], dict]:
     """Open positions and how they were found: {"shown": bool, "cut_off": bool}."""
     if show:
         return shown_positions(await _retry(client.positions, portfolio_id)), {"shown": True, "cut_off": False}
+    if on_progress:
+        await on_progress("reading position history")
     history = []
     for page in range(1, HISTORY_PAGES + 1):
         batch = await _retry(client.position_history, portfolio_id, page)
@@ -386,6 +391,8 @@ async def load_positions(client: BinanceClient, portfolio_id: str, show: bool) -
     now = now_ms()
     trades, cut_off = [], True
     for page in range(1, REBUILD_MAX_PAGES + 1):
+        if on_progress and (page == 1 or page % 5 == 0):
+            await on_progress(f"reading trades (page {page}/{REBUILD_MAX_PAGES})")
         batch = await _retry(client.trades, portfolio_id, now - REBUILD_LOOKBACK_MS, now, page)
         trades.extend(batch)
         if len(batch) < PAGE_SIZE:
