@@ -507,6 +507,8 @@ class TrackerBot:
         for t in removed:
             if t.address not in still_tracked:
                 self.storage.clear_binance_cursor(t.address)
+                self.storage.clear_binance_snapshot(t.address)
+                self._binance_pos_cache.pop(t.address, None)
         self._sync_binance()
         names = ", ".join(f"<b>{html.escape(t.label)}</b>" for t in removed)
         await self._reply(update, f"Stopped tracking {names}.")
@@ -533,7 +535,9 @@ class TrackerBot:
             async def fetch() -> tuple[list[dict], dict, int]:
                 try:
                     show = bool((await self.binance.detail(portfolio_id)).get("positionShow"))
-                    positions, how = await load_positions(self.binance, portfolio_id, show, on_progress=broadcast)
+                    positions, how = await load_positions(
+                        self.binance, portfolio_id, show, on_progress=broadcast, storage=self.storage,
+                    )
                     fetched_at = now_ms()
                     self._binance_pos_cache[portfolio_id] = (
                         time.monotonic() + BINANCE_POSITIONS_CACHE_TTL, positions, how, fetched_at,

@@ -369,7 +369,7 @@ def test_positions_command_deduplicates_concurrent_requests_and_caches(tmp_path)
     release = asyncio.Event()
     calls = 0
 
-    async def fake_load(client, pid, show, on_progress=None):
+    async def fake_load(client, pid, show, on_progress=None, storage=None):
         nonlocal calls
         calls += 1
         if on_progress:
@@ -448,7 +448,7 @@ def test_positions_command_shows_progress_and_cleans_up_status(tmp_path):
     bot._reply = AsyncMock(return_value=status_msg)
     bot.storage.track_binance(ALLOWED, PID, "eagle")
 
-    async def fake_load(client, pid, show, on_progress=None):
+    async def fake_load(client, pid, show, on_progress=None, storage=None):
         assert on_progress is not None
         await on_progress("reading position history")
         await on_progress("reading trades (page 5/30)")
@@ -479,3 +479,124 @@ def test_load_positions_reports_progress_for_hidden_positions():
     asyncio.run(binance.load_positions(client, PID, False, on_progress=on_progress))
     assert steps == ["reading position history", f"reading trades (page 1/{binance.REBUILD_MAX_PAGES})"]
     assert client.trades.await_args.kwargs["page_size"] == binance.REBUILD_PAGE_SIZE == 50
+
+
+def test_load_positions_uses_persistent_snapshot_for_incremental_sync(tmp_path):
+    storage = Storage(str(tmp_path / "t.db"))
+    hour = 3600 * 1000
+    t0 = NOW
+
+    # Cold backfill: 60 trades (2 pages of 50) + 50 closed history rows (page 1 full, page 2 short).
+    old_history = [
+        dict(closed("ETHUSDT", "Long", t0 - 10 * hour - i * 1000, opened=t0 - 11 * hour - i * 1000),
+             positionId=f"p{i}", updateTime=t0 - 10 * hour - i * 1000)
+        for i in range(55)
+    ]
+    # 59 earlier closed ETH trades + 1 open BTC long trade of 1 BTC @ 70,000.
+    old_trades = [trade(t0 - 2 * hour, symbol="BTCUSDT", side="BUY", pos="LONG", qty="1", price="70000")]
+    old_trades += [
+        trade(t0 - 12 * hour - i * 1000, symbol="ETHUSDT", side="BUY", pos="LONG", qty="1", price="3000")
+        for i in range(59)
+    ]
+
+    trade_calls = []
+    hist_calls = []
+
+    class SnapshotClient:
+        def __init__(self, all_trades, all_history):
+            self.all_trades = list(all_trades)
+            self.all_history = list(all_history)
+
+        async def position_history(self, pid, page=1):
+            hist_calls.append(page)
+            size = binance.HISTORY_PAGE_SIZE
+            return self.all_history[(page - 1) * size: page * size]
+
+        async def trades(self, pid, start_ms, end_ms, page=1, page_size=binance.PAGE_SIZE):
+            trade_calls.append((start_ms, end_ms, page, page_size))
+            window = [t for t in self.all_trades if start_ms <= t["orderUpdateTime"] <= end_ms]
+            return window[(page - 1) * page_size: page * page_size]
+
+    client = SnapshotClient(old_trades, old_history)
+    with patch.object(binance, "now_ms", return_value=t0):
+        pos1, how1 = asyncio.run(binance.load_positions(client, PID, False, storage=storage))
+    assert [(p["base"], p["qty"], p["entry"]) for p in pos1] == [("BTC", Decimal(1), Decimal(70000))]
+    assert not how1["cut_off"]
+    assert hist_calls == [1, 2]
+    assert [c[2] for c in trade_calls] == [1, 2]
+
+    # One hour later: 1 new trade adds 3 BTC @ 74,000; position history unchanged.
+    client.all_trades.insert(0, trade(t0 + 30 * 60_000, symbol="BTCUSDT", side="BUY", pos="LONG", qty="3", price="74000"))
+    trade_calls.clear()
+    hist_calls.clear()
+    steps = []
+
+    async def on_progress(step):
+        steps.append(step)
+
+    t1 = t0 + hour
+    with patch.object(binance, "now_ms", return_value=t1):
+        pos2, how2 = asyncio.run(binance.load_positions(client, PID, False, on_progress=on_progress, storage=storage))
+
+    # Warm sync only hit 1 history page (stopped because nothing changed) and 1 trade page starting near t0!
+    assert hist_calls == [1]
+    assert len(trade_calls) == 1 and trade_calls[0][0] == t0 - binance.SNAPSHOT_OVERLAP_MS
+    assert "checking new trades since snapshot" in steps
+    assert [(p["base"], p["qty"], p["entry"]) for p in pos2] == [("BTC", Decimal(4), Decimal(73000))]
+    assert not how2["cut_off"]
+
+
+def test_poller_feeds_existing_snapshot_only_when_continuous(tmp_path):
+    poller, client, storage, _ = make_poller(tmp_path, [])
+    t0 = NOW
+    storage.set_binance_sync_state(PID, synced_ms=t0, oldest_ms=t0 - 10_000, cut_off=False)
+
+    # Continuous poll: 1 trade since t0 (short page < PAGE_SIZE) -> saved AND synced_ms advances.
+    client.list = [trade(t0 + 5_000, symbol="BTCUSDT", qty="2", price="65000")]
+    poll(poller, t0 + 15_000)
+    assert storage.binance_sync_state(PID)["synced_ms"] == t0 + 15_000
+    assert len(storage.binance_trades(PID)) == 1
+
+    # Simulated downtime gap: reset poller (cold `seen`) with 20 brand-new trades all newer than synced_ms.
+    prev_sync = storage.binance_sync_state(PID)["synced_ms"]
+    gap_trades = [trade(prev_sync + 60_000 + i * 1000, symbol="ETHUSDT", qty="1", price="3000") for i in range(20)]
+    client.list = list(reversed(gap_trades))
+    restarted = BinancePoller(client, poller._notify, storage, 15, latency_path=poller._latency_path)
+    poll(restarted, prev_sync + 120_000)
+    # Trades are upserted, but synced_ms must NOT skip over the potential gap before oldest fetched trade.
+    assert storage.binance_sync_state(PID)["synced_ms"] == prev_sync
+
+
+def test_warm_snapshot_gap_over_cap_resets_cache_and_marks_cut_off(tmp_path):
+    storage = Storage(str(tmp_path / "t.db"))
+    t0 = NOW
+    old = trade(t0 - 10_000, symbol="DOGEUSDT", qty="100", price="0.2")
+    storage.replace_binance_trades(PID, [old])
+    storage.set_binance_sync_state(PID, synced_ms=t0, oldest_ms=t0 - 10_000, cut_off=False)
+
+    # Simulate >600 trades since t0 (12 full pages of 50 = 600 BTC trades).
+    flood = [trade(t0 + 1000 + i * 10, symbol="BTCUSDT", qty="1", price="50000") for i in range(600)]
+    flood.reverse()
+
+    class FloodClient:
+        async def position_history(self, pid, page=1):
+            return []
+
+        async def trades(self, pid, start_ms, end_ms, page=1, page_size=binance.PAGE_SIZE):
+            return flood[(page - 1) * page_size: page * page_size]
+
+    with patch.object(binance, "now_ms", return_value=t0 + 20_000):
+        pos, how = asyncio.run(binance.load_positions(FloodClient(), PID, False, storage=storage))
+    assert how["cut_off"] is True
+    # Old pre-gap DOGE trade was replaced so we don't mix stale pre-gap data with post-gap trades.
+    assert {p["base"] for p in pos} == {"BTC"}
+
+
+def test_untrack_binance_clears_position_snapshot(tmp_path):
+    bot = binance_bot(tmp_path, [{"nickname": "eagle", "leadPortfolioId": PID}])
+    bot.storage.track_binance(ALLOWED, PID, "eagle")
+    bot.storage.replace_binance_trades(PID, [trade(NOW)])
+    bot.storage.set_binance_sync_state(PID, NOW, NOW, False)
+    run(bot, bot.cmd_untrack_binance, "eagle")
+    assert bot.storage.binance_sync_state(PID) is None
+    assert bot.storage.binance_trades(PID) == []

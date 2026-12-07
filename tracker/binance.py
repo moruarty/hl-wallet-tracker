@@ -17,6 +17,8 @@ from typing import Awaitable, Callable
 
 import aiohttp
 
+from .storage import binance_history_id, binance_history_update_time
+
 log = logging.getLogger(__name__)
 
 API = "https://www.binance.com/bapi/futures/v1/friendly/future/copy-trade"
@@ -34,6 +36,8 @@ HISTORY_PAGES = 3  # closed positions read to find when each coin's last positio
 REBUILD_LOOKBACK_MS = 30 * 24 * 3600 * 1000  # trades read to rebuild hidden positions
 REBUILD_PAGE_SIZE = 50  # order-history allows 50/page; larger pages trigger "system busy"
 REBUILD_MAX_PAGES = 12  # 600 trades; a very active trader's older trades are cut off
+SNAPSHOT_OVERLAP_MS = 5 * 60 * 1000  # overlap when syncing incrementally so boundary trades aren't missed
+SNAPSHOT_RETENTION_MS = 90 * 24 * 3600 * 1000  # prune closed cache older than 90 days
 
 
 class BinanceError(Exception):
@@ -189,20 +193,23 @@ class BinancePoller:
                 await asyncio.sleep(GAP_BETWEEN_TRADERS)
             await asyncio.sleep(max(self._interval - (time.monotonic() - started), 1))
 
-    async def _fetch(self, pid: str, now: int) -> list[dict]:
+    async def _fetch(self, pid: str, now: int) -> tuple[list[dict], bool]:
         seen = self._seen.get(pid)
         trades = []
+        hit_limit = False
         for page in range(1, MAX_PAGES + 1):
             batch = await self._client.trades(pid, now - LOOKBACK_MS, now, page)
             trades.extend(batch)
             # Stop at a short page, or once this page reaches trades we already have.
             if len(batch) < PAGE_SIZE or seen is None or trade_key(batch[-1]) in seen:
                 break
-        return trades
+            if page == MAX_PAGES:
+                hit_limit = True
+        return trades, hit_limit
 
     async def poll(self, pid: str) -> None:
         now = now_ms()
-        raw = await self._fetch(pid, now)
+        raw, hit_limit = await self._fetch(pid, now)
         seen = self._seen.get(pid)
         new = []
         if seen is None:
@@ -233,6 +240,16 @@ class BinancePoller:
             del seen[key]
         if raw:
             self._storage.set_binance_cursor(pid, max(t["orderUpdateTime"] for t in raw))
+        sync_state = self._storage.binance_sync_state(pid)
+        if sync_state is not None:
+            if raw:
+                self._storage.upsert_binance_trades(pid, raw)
+            # Only advance synced_ms when this poll bridges synced_ms -> now without any gap.
+            synced_ms = sync_state["synced_ms"]
+            if not hit_limit and synced_ms >= now - LOOKBACK_MS:
+                oldest = min((t["orderUpdateTime"] for t in raw), default=now - LOOKBACK_MS)
+                if len(raw) < PAGE_SIZE or oldest <= synced_ms:
+                    self._storage.update_binance_synced_ms(pid, now)
         if new:
             new.sort(key=lambda t: t["time"])
             self._record_latency(pid, [t for t in new if not t["missed"]], now)
@@ -396,28 +413,76 @@ async def _retry(call, *args, attempts: int = 5, wait: float = 2.0, **kwargs):
 async def load_positions(
     client: BinanceClient, portfolio_id: str, show: bool,
     on_progress: Callable[[str], Awaitable[None]] | None = None,
+    storage=None,
 ) -> tuple[list[dict], dict]:
     """Open positions and how they were found: {"shown": bool, "cut_off": bool}."""
     if show:
         return shown_positions(await _retry(client.positions, portfolio_id)), {"shown": True, "cut_off": False}
+    now = now_ms()
+    state = storage.binance_sync_state(portfolio_id) if storage is not None else None
+    if state is not None and state["synced_ms"] < now - REBUILD_LOOKBACK_MS:
+        state = None
+
     if on_progress:
-        await on_progress("reading position history")
-    history = []
+        await on_progress("checking position history" if state else "reading position history")
+    known_hist = storage.binance_position_history_versions(portfolio_id) if state is not None else None
+    fetched_history = []
     for page in range(1, HISTORY_PAGES + 1):
         batch = await _retry(client.position_history, portfolio_id, page)
-        history.extend(batch)
-        if len(batch) < HISTORY_PAGE_SIZE:
-            break
-    now = now_ms()
-    trades, cut_off = [], True
+        if known_hist is not None:
+            changed = [
+                h for h in batch
+                if known_hist.get(binance_history_id(h)) != (h.get("status"), binance_history_update_time(h))
+            ]
+            if changed:
+                storage.upsert_binance_position_history(portfolio_id, changed)
+            if len(batch) < HISTORY_PAGE_SIZE or not changed:
+                break
+        else:
+            fetched_history.extend(batch)
+            if len(batch) < HISTORY_PAGE_SIZE:
+                break
+    if storage is not None and state is None and fetched_history:
+        storage.upsert_binance_position_history(portfolio_id, fetched_history)
+
+    start_ms = (
+        max(state["synced_ms"] - SNAPSHOT_OVERLAP_MS, now - REBUILD_LOOKBACK_MS)
+        if state is not None else now - REBUILD_LOOKBACK_MS
+    )
+    fetched_trades, hit_cap = [], True
     for page in range(1, REBUILD_MAX_PAGES + 1):
-        if on_progress and (page == 1 or page % 3 == 0):
-            await on_progress(f"reading trades (page {page}/{REBUILD_MAX_PAGES})")
+        if on_progress:
+            if state is not None and page == 1:
+                await on_progress("checking new trades since snapshot")
+            elif page == 1 or page % 3 == 0:
+                verb = "reading new trades" if state is not None else "reading trades"
+                await on_progress(f"{verb} (page {page}/{REBUILD_MAX_PAGES})")
         batch = await _retry(
-            client.trades, portfolio_id, now - REBUILD_LOOKBACK_MS, now, page, page_size=REBUILD_PAGE_SIZE,
+            client.trades, portfolio_id, start_ms, now, page, page_size=REBUILD_PAGE_SIZE,
         )
-        trades.extend(batch)
+        fetched_trades.extend(batch)
         if len(batch) < REBUILD_PAGE_SIZE:
-            cut_off = False
+            hit_cap = False
             break
-    return rebuild_positions(trades, history), {"shown": False, "cut_off": cut_off}
+
+    if storage is None:
+        return rebuild_positions(fetched_trades, fetched_history), {"shown": False, "cut_off": hit_cap}
+
+    retention_cutoff = now - SNAPSHOT_RETENTION_MS
+    if state is None or hit_cap:
+        oldest_ms = (
+            min((t["orderUpdateTime"] for t in fetched_trades), default=start_ms)
+            if hit_cap else start_ms
+        )
+        cut_off = hit_cap
+        storage.replace_binance_trades(portfolio_id, fetched_trades)
+    else:
+        storage.upsert_binance_trades(portfolio_id, fetched_trades)
+        oldest_ms = max(state["oldest_ms"], retention_cutoff)
+        cut_off = state["cut_off"] and (now - oldest_ms < REBUILD_LOOKBACK_MS)
+
+    storage.set_binance_sync_state(portfolio_id, now, oldest_ms, cut_off)
+    storage.prune_binance_snapshot(portfolio_id, retention_cutoff)
+    all_trades = storage.binance_trades(portfolio_id)
+    all_history = storage.binance_position_history(portfolio_id)
+    return rebuild_positions(all_trades, all_history), {"shown": False, "cut_off": cut_off}

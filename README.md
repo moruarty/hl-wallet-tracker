@@ -153,10 +153,11 @@ Each chat has its own wallet list and labels. If two chats track the same wallet
   `data/binance_latency.csv`, and `/binance_delay` summarises them.
 - `/binance_positions` uses the trader's own position list when they show it. Most hide it, so the bot rebuilds
   it: Binance's position history says when each coin's last position fully closed, and the trades since
-  then add up to what's open now. This matched traders who show their positions exactly. It reads the
-  last 30 days of trades (up to 600), so a position opened before that shows with an unknown size if it's
-  been partly closed, and not at all if it hasn't. Values are at the entry price, since mark prices aren't
-  available for hidden positions.
+  then add up to what's open now. This matched traders who show their positions exactly. The first rebuild reads
+  the last 30 days of trades (up to 600) and saves a snapshot in SQLite (`data/tracker.db`); later checks only
+  fetch new trades since the snapshot (and the background poller keeps it up to date as trades arrive). A position
+  opened before the oldest cached trade shows with an unknown size if it's been partly closed, and not at all if
+  it hasn't. Values are at the entry price, since mark prices aren't available for hidden positions.
 - Trades made while the bot was offline (up to a day back) are reported after a restart, marked as such.
 - Binance's official API refuses US addresses, including a US-region VM. The copy-trading endpoints
   worked from one when this was written, but that could change.

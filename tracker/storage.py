@@ -12,6 +12,17 @@ class TrackedWallet:
     label: str
 
 
+def binance_history_id(h: dict) -> str:
+    pid = h.get("positionId")
+    if pid is not None:
+        return str(pid)
+    return f"{h['symbol']}:{str(h.get('side', '')).upper()}:{h.get('opened') or 0}"
+
+
+def binance_history_update_time(h: dict) -> int:
+    return int(h.get("updateTime") or h.get("closed") or h.get("opened") or 0)
+
+
 class Storage:
     def __init__(self, path: str):
         if os.path.dirname(path):
@@ -52,6 +63,46 @@ class Storage:
             """CREATE TABLE IF NOT EXISTS chat_settings (
                 chat_id INTEGER PRIMARY KEY,
                 min_notional TEXT NOT NULL DEFAULT '0'
+            )"""
+        )
+        # Persistent incremental snapshot for rebuilding hidden Binance positions without re-fetching every page.
+        self._db.execute(
+            """CREATE TABLE IF NOT EXISTS binance_sync_state (
+                portfolio_id TEXT PRIMARY KEY,
+                synced_ms INTEGER NOT NULL,
+                oldest_ms INTEGER NOT NULL,
+                cut_off INTEGER NOT NULL DEFAULT 0
+            )"""
+        )
+        self._db.execute(
+            """CREATE TABLE IF NOT EXISTS binance_trades (
+                portfolio_id TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                side TEXT NOT NULL,
+                position_side TEXT NOT NULL,
+                order_time INTEGER NOT NULL,
+                order_update_time INTEGER NOT NULL,
+                executed_qty TEXT NOT NULL,
+                avg_price TEXT NOT NULL,
+                total_pnl TEXT NOT NULL,
+                PRIMARY KEY (portfolio_id, symbol, side, position_side, order_time)
+            )"""
+        )
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_binance_trades_updated ON binance_trades(portfolio_id, order_update_time)"
+        )
+        self._db.execute(
+            """CREATE TABLE IF NOT EXISTS binance_position_history (
+                portfolio_id TEXT NOT NULL,
+                position_id TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                side TEXT NOT NULL,
+                status TEXT NOT NULL,
+                opened INTEGER,
+                closed INTEGER,
+                avg_cost TEXT,
+                update_time INTEGER NOT NULL,
+                PRIMARY KEY (portfolio_id, position_id)
             )"""
         )
         self._db.commit()
@@ -118,6 +169,152 @@ class Storage:
     def clear_binance_cursor(self, portfolio_id: str) -> None:
         """Once nobody tracks a trader, so tracking them again later doesn't replay old trades."""
         self._db.execute("DELETE FROM binance_cursor WHERE portfolio_id=?", (portfolio_id,))
+        self._db.commit()
+
+    # ---- Binance position rebuild snapshots ----------------------------------
+    def binance_sync_state(self, portfolio_id: str) -> dict | None:
+        row = self._db.execute(
+            "SELECT synced_ms, oldest_ms, cut_off FROM binance_sync_state WHERE portfolio_id=?",
+            (portfolio_id,),
+        ).fetchone()
+        if not row:
+            return None
+        return {"synced_ms": row[0], "oldest_ms": row[1], "cut_off": bool(row[2])}
+
+    def set_binance_sync_state(self, portfolio_id: str, synced_ms: int, oldest_ms: int, cut_off: bool) -> None:
+        self._db.execute(
+            "INSERT INTO binance_sync_state(portfolio_id, synced_ms, oldest_ms, cut_off) VALUES(?,?,?,?) "
+            "ON CONFLICT(portfolio_id) DO UPDATE SET synced_ms=excluded.synced_ms, "
+            "oldest_ms=excluded.oldest_ms, cut_off=excluded.cut_off",
+            (portfolio_id, synced_ms, oldest_ms, int(cut_off)),
+        )
+        self._db.commit()
+
+    def update_binance_synced_ms(self, portfolio_id: str, synced_ms: int) -> None:
+        self._db.execute(
+            "UPDATE binance_sync_state SET synced_ms=max(synced_ms, ?) WHERE portfolio_id=?",
+            (synced_ms, portfolio_id),
+        )
+        self._db.commit()
+
+    @staticmethod
+    def _trade_row(portfolio_id: str, t: dict) -> tuple:
+        return (
+            portfolio_id, t["symbol"], t["side"], t["positionSide"], int(t["orderTime"]),
+            int(t["orderUpdateTime"]), str(t["executedQty"]), str(t["avgPrice"]), str(t.get("totalPnl", "0")),
+        )
+
+    def upsert_binance_trades(self, portfolio_id: str, trades: list[dict]) -> None:
+        if not trades:
+            return
+        self._db.executemany(
+            """INSERT INTO binance_trades(
+                portfolio_id, symbol, side, position_side, order_time,
+                order_update_time, executed_qty, avg_price, total_pnl
+            ) VALUES(?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(portfolio_id, symbol, side, position_side, order_time) DO UPDATE SET
+                order_update_time=excluded.order_update_time,
+                executed_qty=excluded.executed_qty,
+                avg_price=excluded.avg_price,
+                total_pnl=excluded.total_pnl""",
+            [self._trade_row(portfolio_id, t) for t in trades],
+        )
+        self._db.commit()
+
+    def replace_binance_trades(self, portfolio_id: str, trades: list[dict]) -> None:
+        self._db.execute("DELETE FROM binance_trades WHERE portfolio_id=?", (portfolio_id,))
+        if trades:
+            self._db.executemany(
+                """INSERT INTO binance_trades(
+                    portfolio_id, symbol, side, position_side, order_time,
+                    order_update_time, executed_qty, avg_price, total_pnl
+                ) VALUES(?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(portfolio_id, symbol, side, position_side, order_time) DO UPDATE SET
+                    order_update_time=excluded.order_update_time,
+                    executed_qty=excluded.executed_qty,
+                    avg_price=excluded.avg_price,
+                    total_pnl=excluded.total_pnl""",
+                [self._trade_row(portfolio_id, t) for t in trades],
+            )
+        self._db.commit()
+
+    def binance_trades(self, portfolio_id: str) -> list[dict]:
+        rows = self._db.execute(
+            """SELECT symbol, side, position_side, order_time, order_update_time, executed_qty, avg_price, total_pnl
+            FROM binance_trades WHERE portfolio_id=? ORDER BY order_update_time""",
+            (portfolio_id,),
+        ).fetchall()
+        return [
+            {
+                "symbol": r[0], "side": r[1], "positionSide": r[2], "orderTime": r[3],
+                "orderUpdateTime": r[4], "executedQty": r[5], "avgPrice": r[6], "totalPnl": r[7],
+            }
+            for r in rows
+        ]
+
+    def binance_position_history_versions(self, portfolio_id: str) -> dict[str, tuple[str, int]]:
+        rows = self._db.execute(
+            "SELECT position_id, status, update_time FROM binance_position_history WHERE portfolio_id=?",
+            (portfolio_id,),
+        ).fetchall()
+        return {r[0]: (r[1], r[2]) for r in rows}
+
+    def upsert_binance_position_history(self, portfolio_id: str, history: list[dict]) -> None:
+        if not history:
+            return
+        rows = [
+            (
+                portfolio_id, binance_history_id(h), h["symbol"], h["side"], h["status"],
+                h.get("opened"), h.get("closed"),
+                str(h["avgCost"]) if h.get("avgCost") is not None else None,
+                binance_history_update_time(h),
+            )
+            for h in history
+        ]
+        self._db.executemany(
+            """INSERT INTO binance_position_history(
+                portfolio_id, position_id, symbol, side, status, opened, closed, avg_cost, update_time
+            ) VALUES(?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(portfolio_id, position_id) DO UPDATE SET
+                status=excluded.status,
+                opened=excluded.opened,
+                closed=excluded.closed,
+                avg_cost=excluded.avg_cost,
+                update_time=excluded.update_time""",
+            rows,
+        )
+        self._db.commit()
+
+    def binance_position_history(self, portfolio_id: str) -> list[dict]:
+        rows = self._db.execute(
+            """SELECT position_id, symbol, side, status, opened, closed, avg_cost, update_time
+            FROM binance_position_history WHERE portfolio_id=? ORDER BY update_time DESC""",
+            (portfolio_id,),
+        ).fetchall()
+        return [
+            {
+                "positionId": r[0], "symbol": r[1], "side": r[2], "status": r[3],
+                "opened": r[4], "closed": r[5], "avgCost": r[6], "updateTime": r[7],
+            }
+            for r in rows
+        ]
+
+    def prune_binance_snapshot(self, portfolio_id: str, cutoff_ms: int) -> None:
+        self._db.execute(
+            "DELETE FROM binance_trades WHERE portfolio_id=? AND order_update_time < ?",
+            (portfolio_id, cutoff_ms),
+        )
+        self._db.execute(
+            "DELETE FROM binance_position_history WHERE portfolio_id=? AND status='All Closed' "
+            "AND closed IS NOT NULL AND closed < ?",
+            (portfolio_id, cutoff_ms),
+        )
+        self._db.commit()
+
+    def clear_binance_snapshot(self, portfolio_id: str) -> None:
+        self._db.execute("DELETE FROM binance_sync_state WHERE portfolio_id=?", (portfolio_id,))
+        self._db.execute("DELETE FROM binance_trades WHERE portfolio_id=?", (portfolio_id,))
+        self._db.execute("DELETE FROM binance_position_history WHERE portfolio_id=?", (portfolio_id,))
         self._db.commit()
 
     # ---- Hyperliquid wallets ---------------------------------------------------
