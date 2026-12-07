@@ -353,8 +353,88 @@ def test_positions_command(tmp_path):
     assert load.await_args.args == (bot.binance, PID, False)
     assert callable(load.await_args.kwargs.get("on_progress"))
     assert "matches" in run(bot, bot.cmd_binance_positions, "nobody")
+    bot._binance_pos_cache.clear()
     with patch("tracker.bot.load_positions", AsyncMock(side_effect=BinanceError("busy"))):
         assert "Couldn't load positions for eagle" in run(bot, bot.cmd_binance_positions)
+
+
+def test_positions_command_deduplicates_concurrent_requests_and_caches(tmp_path):
+    bot = binance_bot(tmp_path)
+    bot.storage.track_binance(ALLOWED, PID, "eagle")
+    status_a = SimpleNamespace(edit_text=AsyncMock(), delete=AsyncMock())
+    status_b = SimpleNamespace(edit_text=AsyncMock(), delete=AsyncMock())
+    bot._reply = AsyncMock(side_effect=[status_a, status_b, None, None, None, None])
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def fake_load(client, pid, show, on_progress=None):
+        nonlocal calls
+        calls += 1
+        if on_progress:
+            await on_progress("reading position history")
+        started.set()
+        await release.wait()
+        if on_progress:
+            await on_progress("reading trades (page 3/12)")
+        return [], {"shown": False, "cut_off": False}
+
+    async def go():
+        u = SimpleNamespace(effective_chat=SimpleNamespace(id=ALLOWED))
+        ctx = SimpleNamespace(args=["eagle"])
+        with patch("tracker.bot.load_positions", fake_load):
+            t1 = asyncio.create_task(bot.cmd_binance_positions(u, ctx))
+            await started.wait()
+            t2 = asyncio.create_task(bot.cmd_binance_positions(u, ctx))
+            await asyncio.sleep(0.02)
+            release.set()
+            await asyncio.gather(t1, t2)
+            # Third request within TTL hits the cache without calling load_positions again.
+            await bot.cmd_binance_positions(u, ctx)
+
+    asyncio.run(go())
+    assert calls == 1
+    assert bot.binance.detail.await_count == 1
+    assert any("reading trades (page 3/12)" in c.args[0] for c in status_a.edit_text.await_args_list)
+    assert any("reading position history" in c.args[0] for c in status_b.edit_text.await_args_list)
+    assert any("reading trades (page 3/12)" in c.args[0] for c in status_b.edit_text.await_args_list)
+    status_a.delete.assert_awaited_once()
+    status_b.delete.assert_awaited_once()
+
+
+def test_binance_client_paces_concurrent_requests():
+    import time
+    from contextlib import asynccontextmanager
+
+    starts = []
+
+    class FakeResp:
+        def raise_for_status(self):
+            pass
+
+        async def json(self, content_type=None):
+            return {"code": "000000", "data": {"ok": True}}
+
+    class FakeSession:
+        @asynccontextmanager
+        async def request(self, method, url, json=None):
+            starts.append(time.monotonic())
+            yield FakeResp()
+
+    async def go():
+        client = binance.BinanceClient(min_gap=0.05)
+        client._session = FakeSession()
+        await asyncio.gather(
+            client._request("GET", "/a"),
+            client._request("GET", "/b"),
+            client._request("GET", "/c"),
+        )
+
+    asyncio.run(go())
+    assert len(starts) == 3
+    assert starts[1] - starts[0] >= 0.04
+    assert starts[2] - starts[1] >= 0.04
 
 
 def test_positions_command_shows_progress_and_cleans_up_status(tmp_path):
@@ -398,3 +478,4 @@ def test_load_positions_reports_progress_for_hidden_positions():
     )
     asyncio.run(binance.load_positions(client, PID, False, on_progress=on_progress))
     assert steps == ["reading position history", f"reading trades (page 1/{binance.REBUILD_MAX_PAGES})"]
+    assert client.trades.await_args.kwargs["page_size"] == binance.REBUILD_PAGE_SIZE == 50

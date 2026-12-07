@@ -21,16 +21,19 @@ log = logging.getLogger(__name__)
 
 API = "https://www.binance.com/bapi/futures/v1/friendly/future/copy-trade"
 PROFILE_URL = "https://www.binance.com/en/copy-trading/lead-details/{}"
-PAGE_SIZE = 20  # Binance answers "system busy" to pages much bigger than 50
+PAGE_SIZE = 20  # default page size for live trade polling
 MAX_PAGES = 5  # pages read in one check when a trader has many new trades at once
 LOOKBACK_MS = 24 * 3600 * 1000  # trades older than this are never reported
 FORGET_AFTER_MS = 2 * LOOKBACK_MS
 GAP_BETWEEN_TRADERS = 1.0  # seconds; bursts of requests get "system busy"
+REQUEST_GAP = 1.0  # minimum seconds between any two Binance requests across poller and commands
+BUSY_COOLDOWN = 2.0  # extra breather after Binance replies "system busy" or "Too many requests"
 LATENCY_PATH = "data/binance_latency.csv"
 HISTORY_PAGE_SIZE = 50
 HISTORY_PAGES = 3  # closed positions read to find when each coin's last position ended
 REBUILD_LOOKBACK_MS = 30 * 24 * 3600 * 1000  # trades read to rebuild hidden positions
-REBUILD_MAX_PAGES = 30  # 600 trades; a very active trader's older trades are cut off
+REBUILD_PAGE_SIZE = 50  # order-history allows 50/page; larger pages trigger "system busy"
+REBUILD_MAX_PAGES = 12  # 600 trades; a very active trader's older trades are cut off
 
 
 class BinanceError(Exception):
@@ -47,22 +50,38 @@ def dec(value) -> Decimal:
 
 
 class BinanceClient:
-    def __init__(self) -> None:
+    def __init__(self, min_gap: float = REQUEST_GAP) -> None:
         self._session: aiohttp.ClientSession | None = None
+        self._min_gap = min_gap
+        self._lock: asyncio.Lock | None = None
+        self._next_request_at = 0.0
 
     async def _request(self, method: str, path: str, body: dict | None = None):
-        if self._session is None:
-            self._session = aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=15),
-                # The endpoints serve binance.com's own pages and expect a browser.
-                headers={"User-Agent": "Mozilla/5.0", "Content-Type": "application/json"},
-            )
-        async with self._session.request(method, API + path, json=body) as resp:
-            resp.raise_for_status()
-            data = await resp.json(content_type=None)
-        if data.get("code") != "000000":
-            raise BinanceError(data.get("message") or data.get("code"))
-        return data.get("data")
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        async with self._lock:
+            wait = self._next_request_at - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            if self._session is None:
+                self._session = aiohttp.ClientSession(
+                    timeout=aiohttp.ClientTimeout(total=15),
+                    # The endpoints serve binance.com's own pages and expect a browser.
+                    headers={"User-Agent": "Mozilla/5.0", "Content-Type": "application/json"},
+                )
+            cooldown = self._min_gap
+            try:
+                async with self._session.request(method, API + path, json=body) as resp:
+                    resp.raise_for_status()
+                    data = await resp.json(content_type=None)
+                if data.get("code") != "000000":
+                    if self._min_gap > 0:
+                        cooldown = max(self._min_gap, BUSY_COOLDOWN)
+                    raise BinanceError(data.get("message") or data.get("code"))
+                return data.get("data")
+            finally:
+                if cooldown > 0:
+                    self._next_request_at = time.monotonic() + cooldown
 
     async def search(self, nickname: str) -> list[dict]:
         """Lead traders whose nickname matches, best match first as Binance ranks them."""
@@ -75,11 +94,13 @@ class BinanceClient:
     async def detail(self, portfolio_id: str) -> dict:
         return await self._request("GET", f"/lead-portfolio/detail?portfolioId={portfolio_id}") or {}
 
-    async def trades(self, portfolio_id: str, start_ms: int, end_ms: int, page: int = 1) -> list[dict]:
+    async def trades(
+        self, portfolio_id: str, start_ms: int, end_ms: int, page: int = 1, page_size: int = PAGE_SIZE
+    ) -> list[dict]:
         """Completed trades, newest first."""
         data = await self._request("POST", "/lead-portfolio/order-history", {
             "portfolioId": portfolio_id, "startTime": start_ms, "endTime": end_ms,
-            "pageNumber": page, "pageSize": PAGE_SIZE,
+            "pageNumber": page, "pageSize": page_size,
         })
         return (data or {}).get("list") or []
 
@@ -361,11 +382,11 @@ def rebuild_positions(trades: list[dict], history: list[dict]) -> list[dict]:
     return out
 
 
-async def _retry(call, *args, attempts: int = 4, wait: float = 2.0):
-    """Binance answers "system busy" now and then, especially alongside the poller's checks."""
+async def _retry(call, *args, attempts: int = 5, wait: float = 2.0, **kwargs):
+    """Binance answers "system busy" or "Too many requests" now and then, especially alongside the poller."""
     for attempt in range(attempts):
         try:
-            return await call(*args)
+            return await call(*args, **kwargs)
         except BinanceError:
             if attempt == attempts - 1:
                 raise
@@ -387,16 +408,16 @@ async def load_positions(
         history.extend(batch)
         if len(batch) < HISTORY_PAGE_SIZE:
             break
-        await asyncio.sleep(GAP_BETWEEN_TRADERS)
     now = now_ms()
     trades, cut_off = [], True
     for page in range(1, REBUILD_MAX_PAGES + 1):
-        if on_progress and (page == 1 or page % 5 == 0):
+        if on_progress and (page == 1 or page % 3 == 0):
             await on_progress(f"reading trades (page {page}/{REBUILD_MAX_PAGES})")
-        batch = await _retry(client.trades, portfolio_id, now - REBUILD_LOOKBACK_MS, now, page)
+        batch = await _retry(
+            client.trades, portfolio_id, now - REBUILD_LOOKBACK_MS, now, page, page_size=REBUILD_PAGE_SIZE,
+        )
         trades.extend(batch)
-        if len(batch) < PAGE_SIZE:
+        if len(batch) < REBUILD_PAGE_SIZE:
             cut_off = False
             break
-        await asyncio.sleep(GAP_BETWEEN_TRADERS)
     return rebuild_positions(trades, history), {"shown": False, "cut_off": cut_off}

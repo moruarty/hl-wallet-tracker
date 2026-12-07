@@ -5,6 +5,7 @@ import inspect
 import logging
 import re
 import secrets
+import time
 from collections import OrderedDict
 from decimal import Decimal, InvalidOperation
 
@@ -33,6 +34,7 @@ MAX_WALLETS = 10  # Hyperliquid: max 10 unique users in websocket user subscript
 MAX_BINANCE_TRADERS = 20  # each one is a request per check, and Binance answers bursts with "system busy"
 SHOW_ALL_PREFIX = "all:"
 MAX_SAVED_LISTS = 200  # "Show all" lists kept in memory; older buttons stop working
+BINANCE_POSITIONS_CACHE_TTL = 30.0  # seconds; avoids duplicate scrapes when requested back-to-back
 
 HELP = (
     "<b>Hyperliquid wallet tracker</b>\n"
@@ -65,6 +67,8 @@ class TrackerBot:
         self.engine = Engine(self.info, cfg.hl_ws_url, self.notify, cfg.batch_interval)
         self.binance = BinanceClient()
         self.binance_poller = BinancePoller(self.binance, self.notify_binance, self.storage, cfg.binance_poll_interval)
+        self._binance_pos_cache: dict[str, tuple[float, list[dict], dict, int]] = {}
+        self._binance_pos_inflight: dict[str, tuple[asyncio.Task, list, list[str]]] = {}
         self.app = (
             Application.builder()
             .token(cfg.bot_token)
@@ -121,6 +125,8 @@ class TrackerBot:
                  len({w.address for w in self.storage.all()}), len({t.address for t in self.storage.all_binance()}))
 
     async def _post_shutdown(self, app: Application) -> None:
+        for task, _, _ in list(self._binance_pos_inflight.values()):
+            task.cancel()
         await self.engine.stop()
         await self.binance_poller.stop()
         await self.info.close()
@@ -505,6 +511,57 @@ class TrackerBot:
         names = ", ".join(f"<b>{html.escape(t.label)}</b>" for t in removed)
         await self._reply(update, f"Stopped tracking {names}.")
 
+    async def _get_binance_positions(self, portfolio_id: str, on_progress=None) -> tuple[list[dict], dict, int]:
+        """Load a Binance trader's positions, sharing any in-flight fetch and caching briefly."""
+        cached = self._binance_pos_cache.get(portfolio_id)
+        if cached is not None and cached[0] > time.monotonic():
+            return cached[1], cached[2], cached[3]
+
+        inflight = self._binance_pos_inflight.get(portfolio_id)
+        if inflight is None:
+            listeners: list = []
+            latest = [""]
+
+            async def broadcast(step: str) -> None:
+                latest[0] = step
+                for cb in list(listeners):
+                    try:
+                        await cb(step)
+                    except Exception:
+                        pass
+
+            async def fetch() -> tuple[list[dict], dict, int]:
+                try:
+                    show = bool((await self.binance.detail(portfolio_id)).get("positionShow"))
+                    positions, how = await load_positions(self.binance, portfolio_id, show, on_progress=broadcast)
+                    fetched_at = now_ms()
+                    self._binance_pos_cache[portfolio_id] = (
+                        time.monotonic() + BINANCE_POSITIONS_CACHE_TTL, positions, how, fetched_at,
+                    )
+                    return positions, how, fetched_at
+                finally:
+                    cur = self._binance_pos_inflight.get(portfolio_id)
+                    if cur is not None and cur[0] is task:
+                        self._binance_pos_inflight.pop(portfolio_id, None)
+
+            task = asyncio.create_task(fetch())
+            inflight = (task, listeners, latest)
+            self._binance_pos_inflight[portfolio_id] = inflight
+
+        task, listeners, latest = inflight
+        if on_progress is not None:
+            listeners.append(on_progress)
+            if latest[0]:
+                try:
+                    await on_progress(latest[0])
+                except Exception:
+                    pass
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if on_progress is not None and on_progress in listeners:
+                listeners.remove(on_progress)
+
     async def cmd_binance_positions(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         traders = self.storage.binance_for_chat(update.effective_chat.id)
         key = " ".join(ctx.args).strip().lower()
@@ -533,14 +590,13 @@ class TrackerBot:
                     )
 
                 try:
-                    show = bool((await self.binance.detail(t.address)).get("positionShow"))
-                    positions, how = await load_positions(self.binance, t.address, show, on_progress=on_progress)
+                    positions, how, fetched_at = await self._get_binance_positions(t.address, on_progress=on_progress)
                 except Exception:
                     log.exception("Loading Binance positions failed")
                     await self._reply(update, f"Couldn't load positions for {name} right now. "
                                               "Binance may be busy; try again in a minute.")
                     continue
-                for text in format_binance_positions(t.label, t.address, positions, how, now_ms()):
+                for text in format_binance_positions(t.label, t.address, positions, how, fetched_at):
                     await self._reply(update, text)
         finally:
             await self._delete_status(status_msg)
