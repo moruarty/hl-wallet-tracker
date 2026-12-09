@@ -67,23 +67,28 @@ def side_word(side: str) -> str:
     return "Buy" if side == "B" else "Sell"
 
 
+def _fill_group_key(f: dict) -> tuple:
+    """Group key for merging fills within a batch (keeps coins, directions and liquidations separate)."""
+    return f["coin"], f["side"], f["dir"], bool(f.get("liquidation"))
+
+
 def _aggregate_fills(fills: list[dict]) -> list[dict]:
-    """Merge partial fills of the same order into one line (size-weighted price)."""
+    """Merge fills of the same coin and direction in a batch into one line (size-weighted price)."""
     groups: dict[tuple, dict] = {}
     for f in fills:
-        key = (f["coin"], f["oid"], f["dir"])
+        key = _fill_group_key(f)
         sz, px = Decimal(f["sz"]), Decimal(f["px"])
         g = groups.get(key)
         if g is None:
             groups[key] = g = {
                 "coin": f["coin"], "dir": f["dir"], "side": f["side"], "sz": Decimal(0),
-                "notional": Decimal(0), "pnl": Decimal(0), "count": 0, "liq": False, "crossed": f.get("crossed"),
+                "notional": Decimal(0), "pnl": Decimal(0), "count": 0, "liq": bool(f.get("liquidation")),
+                "crossed": f.get("crossed"),
             }
         g["sz"] += sz
         g["notional"] += sz * px
         g["pnl"] += Decimal(f.get("closedPnl", "0"))
         g["count"] += 1
-        g["liq"] = g["liq"] or bool(f.get("liquidation"))
     return list(groups.values())
 
 
@@ -485,8 +490,8 @@ def filter_hl_events(
         if fills:
             totals: dict[tuple, Decimal] = defaultdict(Decimal)
             for f in fills:
-                totals[(f["coin"], f["oid"], f["dir"])] += Decimal(f["sz"]) * Decimal(f["px"])
-            fills = [f for f in fills if totals[(f["coin"], f["oid"], f["dir"])] >= min_notional]
+                totals[_fill_group_key(f)] += Decimal(f["sz"]) * Decimal(f["px"])
+            fills = [f for f in fills if totals[_fill_group_key(f)] >= min_notional]
         if orders:
             kept: list[OrderEvent] = []
             for item in group_orders(orders):

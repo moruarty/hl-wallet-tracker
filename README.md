@@ -95,8 +95,8 @@ A Telegram bot that watches Hyperliquid wallets and posts:
 - **Fills**: every fill, with direction (Open Long, Close Short, ...), average price, notional,
   and closed PnL. Liquidations are flagged.
 
-Events are **batched every 5 seconds** (configurable): one message per wallet per batch, and partial
-fills of the same order are merged into one line, so a burst of fills doesn't spam the chat.
+Events are **batched every 5 seconds** (configurable): one message per wallet per batch, and fills of
+the same coin and direction are merged into one line, so a burst of orders or partial fills doesn't spam the chat.
 A market order shows only as its fill. IOC and post-only orders rejected on arrival are hidden, because
 they never rested on the book.
 

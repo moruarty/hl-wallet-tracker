@@ -81,6 +81,35 @@ def test_trade_circles_show_direction_at_a_glance():
     assert "🔥🟢 <b>Close Long 1 ETH</b>" in format_update("me", WALLET, [liq], [], NAMES)[0]
 
 
+def test_multiple_orders_of_same_coin_and_direction_merge_into_one_line():
+    from decimal import Decimal
+    from tracker.formatting import filter_hl_events
+
+    fills = [
+        {"coin": "BTC", "px": "50100", "sz": "6", "side": "A", "dir": "Open Short", "oid": 101,
+         "tid": 1, "time": 1, "closedPnl": "0"},
+        {"coin": "BTC", "px": "50200", "sz": "6", "side": "A", "dir": "Open Short", "oid": 102,
+         "tid": 2, "time": 2, "closedPnl": "0"},
+        {"coin": "BTC", "px": "50300", "sz": "2", "side": "B", "dir": "Close Short", "oid": 103,
+         "tid": 3, "time": 3, "closedPnl": "-200"},
+        {"coin": "BTC", "px": "50000", "sz": "1", "side": "A", "dir": "Open Short", "oid": 104,
+         "tid": 4, "time": 4, "closedPnl": "0", "liquidation": {"method": "market"}},
+    ]
+    text = format_update("me", WALLET, fills, [], NAMES)[0]
+    assert "🔴🔴 <b>Open Short 12 BTC</b> @ <b>50,150</b> (2 fills)" in text
+    assert "<b>$601,800</b>" in text
+    assert "🔴 <b>Close Short 2 BTC</b> @ <b>50,300</b>" in text
+    assert "🔥🔴🔴 <b>Open Short 1 BTC</b> @ <b>50,000</b>" in text
+
+    # Filter notional uses the same merged group across orders (2 x $600 = $1,200 >= $1,000).
+    small_pair = [
+        {"coin": "SOL", "px": "100", "sz": "6", "side": "A", "dir": "Open Short", "oid": 201, "tid": 5, "time": 5},
+        {"coin": "SOL", "px": "100", "sz": "6", "side": "A", "dir": "Open Short", "oid": 202, "tid": 6, "time": 6},
+    ]
+    kept, _ = filter_hl_events(small_pair, [], NAMES, set(), Decimal("1000"))
+    assert len(kept) == 2
+
+
 def test_largest_position_comes_first():
     text = format_positions("me", WALLET, [state("1", SHORT_ETH), state("1", LONG_XYZ)], NAMES)[0]
     assert text.index("xyz:COIN") < text.index("ETH")
