@@ -28,7 +28,7 @@ if [ "${SKIP_BUILD_WAIT:-0}" != "1" ]; then
   echo "Waiting for GitHub Actions build of ${SHA:0:7}..."
   RUN_ID=""
   for _ in $(seq 1 30); do
-    RUN_ID="$(gh run list --repo "$REPO" --workflow build.yml --commit "$SHA" --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+    RUN_ID="$(gh run list --repo "$REPO" --workflow build.yml --commit "$SHA" --limit 1 --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null || true)"
     if [ -n "$RUN_ID" ]; then
       break
     fi
