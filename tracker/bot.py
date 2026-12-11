@@ -35,7 +35,8 @@ MAX_BINANCE_TRADERS = 20  # each one is a request per check, and Binance answers
 SHOW_ALL_PREFIX = "all:"
 MAX_SAVED_LISTS = 200  # "Show all" lists kept in memory; older buttons stop working
 BINANCE_POSITIONS_CACHE_TTL = 30.0  # seconds; avoids duplicate scrapes when requested back-to-back
-LIVE_CARD_WINDOW = 180.0  # seconds; rolling window to edit the latest message in place during a chase/TWAP
+LIVE_CARD_WINDOW = 180.0  # seconds; grace window after a chase stops (or between non-chase fills)
+MAX_ACTIVE_CHASE_AGE = 24 * 3600.0  # safety ceiling for an active resting chase limit
 
 HELP = (
     "<b>Hyperliquid wallet tracker</b>\n"
@@ -122,7 +123,8 @@ class TrackerBot:
             BotCommand("chatid", "Show this chat's ID"),
             BotCommand("help", "Help"),
         ])
-        self.storage.prune_chase_states(time.time() - LIVE_CARD_WINDOW)
+        now_epoch = time.time()
+        self.storage.prune_chase_states(now_epoch - LIVE_CARD_WINDOW, now_epoch - MAX_ACTIVE_CHASE_AGE)
         self.engine.start()
         await self._sync()
         self._sync_binance()
@@ -158,10 +160,14 @@ class TrackerBot:
     async def notify(self, address: str, fills: list[dict], orders: list[OrderEvent]) -> None:
         now = time.monotonic()
         now_epoch = time.time()
-        self.storage.prune_chase_states(now_epoch - LIVE_CARD_WINDOW)
+        idle_cutoff = now_epoch - LIVE_CARD_WINDOW
+        active_cutoff = now_epoch - MAX_ACTIVE_CHASE_AGE
+        self.storage.prune_chase_states(idle_cutoff, active_cutoff)
         if len(self._live_cards) > 100:
             self._live_cards = {
-                k: c for k, c in self._live_cards.items() if now - c.updated_at <= LIVE_CARD_WINDOW
+                k: c for k, c in self._live_cards.items()
+                if (c.has_active_chase() and now - c.updated_at <= MAX_ACTIVE_CHASE_AGE)
+                or now - c.updated_at <= LIVE_CARD_WINDOW
             }
         for w in self.storage.all():
             if w.address != address or w.chat_id not in self.cfg.allowed_chat_ids:
@@ -186,20 +192,25 @@ class TrackerBot:
                 coins = {f["coin"] for f in chat_fills} | {e.order["coin"] for e in chat_orders}
                 saved_sessions = {
                     c: s for c in coins
-                    if (s := self.storage.get_chase_state(w.chat_id, address, c, now_epoch - LIVE_CARD_WINDOW))
+                    if (s := self.storage.get_chase_state(w.chat_id, address, c, idle_cutoff, active_cutoff))
                 }
                 key = (w.chat_id, address)
                 existing = self._live_cards.get(key)
+                still_live = existing is not None and (
+                    (existing.has_active_chase() and now - existing.updated_at <= MAX_ACTIVE_CHASE_AGE)
+                    or now - existing.updated_at <= LIVE_CARD_WINDOW
+                )
                 can_edit = (
-                    existing is not None
+                    still_live
                     and existing.message_id > 0
                     and existing.message_id == self._last_msg_id.get(w.chat_id)
-                    and now - existing.updated_at <= LIVE_CARD_WINDOW
                 )
                 card = existing if can_edit else LiveCard()
                 chased = card.apply(chat_fills, chat_orders, saved_sessions=saved_sessions)
                 for c, cs in chased.items():
-                    self.storage.save_chase_state(w.chat_id, address, c, cs.to_session_dict(), now_epoch)
+                    self.storage.save_chase_state(
+                        w.chat_id, address, c, cs.to_session_dict(), now_epoch, active=cs.has_active_limit(),
+                    )
                 if card.is_empty():
                     continue
                 pages = card.format(w.label, address, self.coin_names)

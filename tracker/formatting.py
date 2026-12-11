@@ -533,6 +533,7 @@ class CoinChaseState:
     fills: list[dict] = field(default_factory=list)
     prior_fills: dict[tuple[str, str, bool], dict] = field(default_factory=dict)
     active_limits: dict[int, OrderEvent] = field(default_factory=dict)
+    inherited_active_oids: dict[int, Decimal] = field(default_factory=dict)  # oid -> remaining sz from prior msg
     last_canceled: dict[str, list[OrderEvent]] = field(default_factory=dict)  # side -> canceled plain limits
     recent_canceled_sides: set[str] = field(default_factory=set)
     other_orders: list[OrderEvent] = field(default_factory=list)  # triggers, rejections, etc.
@@ -550,9 +551,15 @@ class CoinChaseState:
                 "pnl": Decimal(str(item.get("pnl", "0"))),
                 "count": int(item.get("count", 0)),
             }
+        active_oids = {
+            int(oid): Decimal(str(sz))
+            for oid, sz in (data.get("active_oids") or {}).items()
+            if Decimal(str(sz)) > 0
+        }
         return cls(
             coin=coin,
             prior_fills=prior,
+            inherited_active_oids=active_oids,
             recent_canceled_sides=set(data.get("recent_canceled_sides") or ()),
             reprices=int(data.get("reprices", 0)),
             inherited_chase=True,
@@ -574,9 +581,13 @@ class CoinChaseState:
                 cur["notional"] += g["notional"]
                 cur["pnl"] += g["pnl"]
                 cur["count"] += g["count"]
+        active_oids = {str(oid): str(sz) for oid, sz in self.inherited_active_oids.items() if sz > 0}
+        for oid, ev in self.active_limits.items():
+            active_oids[str(oid)] = str(ev.order["sz"])
         return {
             "reprices": self.reprices,
             "recent_canceled_sides": sorted(self.recent_canceled_sides),
+            "active_oids": active_oids,
             "fills": [
                 {
                     "side": side, "dir": dir_, "liq": liq,
@@ -590,6 +601,9 @@ class CoinChaseState:
     def is_chasing(self) -> bool:
         return self.reprices > 0 or self.inherited_chase
 
+    def has_active_limit(self) -> bool:
+        return bool(self.active_limits or self.inherited_active_oids)
+
     def is_empty(self) -> bool:
         return not (self.fills or self.active_limits or self.last_canceled or self.other_orders)
 
@@ -602,14 +616,19 @@ class CoinChaseState:
                     filled_by_oid[f["oid"]] += Decimal(f["sz"])
             for oid, filled_sz in filled_by_oid.items():
                 ev = self.active_limits.get(oid)
-                if ev is None:
-                    continue
-                rem = Decimal(ev.order["sz"]) - filled_sz
-                if rem <= 0:
-                    del self.active_limits[oid]
-                else:
-                    updated_order = dict(ev.order, sz=str(rem))
-                    self.active_limits[oid] = OrderEvent(ev.kind, ev.status, updated_order, ev.info)
+                if ev is not None:
+                    rem = Decimal(ev.order["sz"]) - filled_sz
+                    if rem <= 0:
+                        del self.active_limits[oid]
+                    else:
+                        updated_order = dict(ev.order, sz=str(rem))
+                        self.active_limits[oid] = OrderEvent(ev.kind, ev.status, updated_order, ev.info)
+                if oid in self.inherited_active_oids:
+                    rem = self.inherited_active_oids[oid] - filled_sz
+                    if rem <= 0:
+                        del self.inherited_active_oids[oid]
+                    else:
+                        self.inherited_active_oids[oid] = rem
 
         # Plain limit orders placed AND canceled within the same 5s batch are chase blinks.
         new_plain_oids = {e.order["oid"] for e in orders if e.kind == "new" and _is_plain_limit(e)}
@@ -634,6 +653,7 @@ class CoinChaseState:
             oid = e.order["oid"]
             side = e.order["side"]
             self.active_limits.pop(oid, None)
+            self.inherited_active_oids.pop(oid, None)
             if side in new_sides_in_batch or any(ev.order["side"] == side for ev in self.active_limits.values()):
                 self.reprices += 1
                 self.last_canceled.pop(side, None)
@@ -647,6 +667,7 @@ class CoinChaseState:
         for e in plain_news:
             oid = e.order["oid"]
             side = e.order["side"]
+            self.inherited_active_oids.pop(oid, None)
             if side in self.recent_canceled_sides:
                 self.recent_canceled_sides.discard(side)
                 prev = self.last_canceled.pop(side, [])
@@ -724,6 +745,9 @@ class LiveCard:
     def is_empty(self) -> bool:
         return not any(not cs.is_empty() for cs in self.coins.values())
 
+    def has_active_chase(self) -> bool:
+        return any(cs.is_chasing() and cs.has_active_limit() for cs in self.coins.values())
+
     def apply(
         self, fills: list[dict], orders: list[OrderEvent],
         saved_sessions: dict[str, dict] | None = None,
@@ -762,7 +786,7 @@ class LiveCard:
         header = wallet_link(label, address)
         chasing_states = [cs for cs in self.coins.values() if cs.is_chasing()]
         if chasing_states:
-            verb = "Chasing" if any(cs.active_limits for cs in chasing_states) else "Chase"
+            verb = "Chasing" if any(cs.has_active_limit() for cs in chasing_states) else "Chase"
             names = ", ".join(html.escape(coin_name(cs.coin)) for cs in chasing_states)
             header += f" · 🔄 {verb} <b>{names}</b>"
 

@@ -114,9 +114,13 @@ class Storage:
                 coin TEXT NOT NULL,
                 state_json TEXT NOT NULL,
                 updated_at REAL NOT NULL,
+                active INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (chat_id, address, coin)
             )"""
         )
+        cols = {r[1] for r in self._db.execute("PRAGMA table_info(hl_chase_state)").fetchall()}
+        if "active" not in cols:
+            self._db.execute("ALTER TABLE hl_chase_state ADD COLUMN active INTEGER NOT NULL DEFAULT 0")
         self._db.commit()
 
     # ---- Binance lead traders ------------------------------------------------
@@ -435,24 +439,31 @@ class Storage:
         self._db.commit()
 
     # ---- Active Hyperliquid chase sessions (ephemeral, auto-pruned) ----------
-    def get_chase_state(self, chat_id: int, address: str, coin: str, min_updated_at: float) -> dict | None:
+    def get_chase_state(
+        self, chat_id: int, address: str, coin: str, idle_cutoff: float, active_cutoff: float | None = None
+    ) -> dict | None:
         row = self._db.execute(
-            "SELECT state_json, updated_at FROM hl_chase_state WHERE chat_id=? AND address=? AND coin=?",
+            "SELECT state_json, updated_at, active FROM hl_chase_state WHERE chat_id=? AND address=? AND coin=?",
             (chat_id, address, coin),
         ).fetchone()
-        if not row or row[1] < min_updated_at:
+        if not row:
+            return None
+        min_ts = active_cutoff if (row[2] and active_cutoff is not None) else idle_cutoff
+        if row[1] < min_ts:
             return None
         try:
             return json.loads(row[0])
         except ValueError:
             return None
 
-    def save_chase_state(self, chat_id: int, address: str, coin: str, state: dict, updated_at: float) -> None:
+    def save_chase_state(
+        self, chat_id: int, address: str, coin: str, state: dict, updated_at: float, active: bool = False
+    ) -> None:
         self._db.execute(
-            "INSERT INTO hl_chase_state(chat_id, address, coin, state_json, updated_at) VALUES(?,?,?,?,?) "
+            "INSERT INTO hl_chase_state(chat_id, address, coin, state_json, updated_at, active) VALUES(?,?,?,?,?,?) "
             "ON CONFLICT(chat_id, address, coin) DO UPDATE SET "
-            "state_json=excluded.state_json, updated_at=excluded.updated_at",
-            (chat_id, address, coin, json.dumps(state), updated_at),
+            "state_json=excluded.state_json, updated_at=excluded.updated_at, active=excluded.active",
+            (chat_id, address, coin, json.dumps(state), updated_at, int(active)),
         )
         self._db.commit()
 
@@ -463,7 +474,13 @@ class Storage:
         )
         self._db.commit()
 
-    def prune_chase_states(self, cutoff_epoch: float) -> int:
-        cur = self._db.execute("DELETE FROM hl_chase_state WHERE updated_at < ?", (cutoff_epoch,))
+    def prune_chase_states(self, idle_cutoff: float, active_cutoff: float | None = None) -> int:
+        if active_cutoff is None:
+            cur = self._db.execute("DELETE FROM hl_chase_state WHERE updated_at < ?", (idle_cutoff,))
+        else:
+            cur = self._db.execute(
+                "DELETE FROM hl_chase_state WHERE (active = 0 AND updated_at < ?) OR (active = 1 AND updated_at < ?)",
+                (idle_cutoff, active_cutoff),
+            )
         self._db.commit()
         return cur.rowcount

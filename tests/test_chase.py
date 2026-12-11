@@ -280,13 +280,13 @@ def test_chase_state_persists_across_restart_and_auto_prunes_after_window(tmp_pa
 
     async def phase2():
         with patch("tracker.bot.time.time", side_effect=lambda: now_clock[0]):
-            await bot2.notify(WALLET, [fill(2, 2, "5", "100", coin="AAVE")], [])
+            await bot2.notify(WALLET, [fill(2, 2, "10", "100", coin="AAVE")], [])
 
     asyncio.run(phase2())
     assert "🔄 Chase <b>AAVE</b>" in sent2[0][2]
-    assert "Chase total: <b>15 AAVE</b>" in sent2[0][2]
+    assert "Chase total: <b>20 AAVE</b>" in sent2[0][2]
 
-    # Advance past the 3-minute rolling window -> chase state auto-prunes to 0 rows, fresh trade has no chase tag
+    # Advance past the 3-minute grace window after chase completed -> auto-prunes to 0 rows
     now_clock[0] += LIVE_CARD_WINDOW + 10.0
     bot3, sent3, _ = setup_bot(tmp_path)
 
@@ -298,6 +298,86 @@ def test_chase_state_persists_across_restart_and_auto_prunes_after_window(tmp_pa
     assert "🔄" not in sent3[0][2] and "Chase total" not in sent3[0][2]
     rows = bot3.storage._db.execute("SELECT COUNT(*) FROM hl_chase_state").fetchone()[0]
     assert rows == 0
+
+
+def test_active_chase_keeps_editing_past_3_minutes_until_it_stops(tmp_path):
+    mono = [1000.0]
+    wall = [10_000.0]
+    bot, sent, edited = setup_bot(tmp_path)
+
+    async def go():
+        with patch("tracker.bot.time.monotonic", side_effect=lambda: mono[0]), \
+                patch("tracker.bot.time.time", side_effect=lambda: wall[0]):
+            # Start chase with resting limit oid=2 (40 AAVE)
+            await bot.notify(
+                WALLET,
+                [],
+                [ev("canceled", 1, "40", "90", coin="AAVE"), ev("new", 2, "40", "89", coin="AAVE")],
+            )
+            # 20 minutes pass with no other chat messages -> STILL edits the same message!
+            mono[0] += 1200.0
+            wall[0] += 1200.0
+            await bot.notify(
+                WALLET,
+                [],
+                [ev("canceled", 2, "40", "89", coin="AAVE"), ev("new", 3, "40", "88.5", coin="AAVE")],
+            )
+            # 30 more minutes pass -> oid=3 fills completely (chase stops!) -> STILL edits same message!
+            mono[0] += 1800.0
+            wall[0] += 1800.0
+            await bot.notify(WALLET, [fill(1, 3, "40", "88.5", coin="AAVE")], [])
+            # Now chase has stopped; 4 minutes quiet (> 3m grace) -> next trade starts fresh & prunes DB!
+            mono[0] += LIVE_CARD_WINDOW + 60.0
+            wall[0] += LIVE_CARD_WINDOW + 60.0
+            await bot.notify(WALLET, [fill(2, 4, "5", "88", coin="AAVE")], [])
+
+    asyncio.run(go())
+    assert len(sent) == 2
+    assert len(edited) == 2 and all(mid == sent[0][1] for _, mid, _ in edited)
+    assert "🔄 Chasing <b>AAVE</b>" in edited[0][2] and "repriced 2×" in edited[0][2]
+    assert "🔄 Chase <b>AAVE</b>" in edited[1][2] and "Open Short 40 AAVE" in edited[1][2]
+    assert "🔄" not in sent[1][2] and "Open Short 5 AAVE" in sent[1][2]
+    rows = bot.storage._db.execute("SELECT COUNT(*) FROM hl_chase_state").fetchone()[0]
+    assert rows == 0
+
+
+def test_interrupted_active_chase_survives_long_wait_until_resting_order_fills(tmp_path):
+    mono = [1000.0]
+    wall = [10_000.0]
+    bot, sent, edited = setup_bot(tmp_path)
+
+    async def go():
+        with patch("tracker.bot.time.monotonic", side_effect=lambda: mono[0]), \
+                patch("tracker.bot.time.time", side_effect=lambda: wall[0]):
+            await bot.notify(
+                WALLET,
+                [fill(1, 1, "10", "100", coin="AAVE")],
+                [ev("canceled", 1, "10", "101", coin="AAVE"), ev("new", 2, "10", "100", coin="AAVE")],
+            )
+            # Someone talks in chat
+            await bot._on_chat_message(
+                SimpleNamespace(effective_chat=SimpleNamespace(id=ALLOWED), effective_message=SimpleNamespace(message_id=25)),
+                None,
+            )
+            # 15 minutes later (past 3m idle grace, but oid=2 is still active!): partial fill of 4/10
+            mono[0] += 900.0
+            wall[0] += 900.0
+            await bot.notify(WALLET, [fill(2, 2, "4", "100", coin="AAVE")], [])
+            # Another 15 minutes later: remaining 6/10 fills -> edits that new message & ends chase
+            mono[0] += 900.0
+            wall[0] += 900.0
+            await bot.notify(WALLET, [fill(3, 2, "6", "100", coin="AAVE")], [])
+
+    asyncio.run(go())
+    assert len(sent) == 2 and len(edited) == 1
+    assert "🔄 Chasing <b>AAVE</b>" in sent[1][2] and "Chase total: <b>14 AAVE</b>" in sent[1][2]
+    assert "🔄 Chase <b>AAVE</b>" in edited[0][2] and "Chase total: <b>20 AAVE</b>" in edited[0][2]
+    # Active flag in DB is now 0 so it will prune after 3m grace
+    active_flag = bot.storage._db.execute(
+        "SELECT active FROM hl_chase_state WHERE chat_id=? AND address=? AND coin='AAVE'",
+        (ALLOWED, WALLET),
+    ).fetchone()[0]
+    assert active_flag == 0
 
 
 def test_untrack_clears_stored_chase_state(tmp_path):
