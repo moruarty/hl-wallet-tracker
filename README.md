@@ -1,5 +1,7 @@
 # Hyperliquid wallet tracker (Telegram bot)
 
+Written in Rust (`hl-tracker` + `hl-tracker-monitor`), compiled in GitHub Actions for Linux `x86_64`, and deployed to the VM as prebuilt binaries (no compiling on the VM).
+
 ## Deploy changes (quick reference)
 
 Run these in Git Bash from the project folder.
@@ -14,15 +16,13 @@ git add -A
 git commit -m "Describe your change"
 ```
 
-**2. Send them to GitHub and the VM, and restart the bot:**
+**2. Push, build in GitHub Actions, and deploy to the VM:**
 
 ```bash
 bash deploy/sync.sh
 ```
 
-That one command pushes to GitHub, pulls the code on the VM, installs any new dependencies and restarts
-the bot, so there's no separate stop and start. It stops if you have uncommitted changes, and it prints
-the logs if the bot doesn't come back up.
+That one command pushes `main` to GitHub, waits for GitHub Actions to run `cargo test` and build the Linux release binaries, downloads the prebuilt binaries onto the VM atomically, updates the systemd units, and restarts the bot (preserving `.env` and `data/tracker.db`). It stops if you have uncommitted changes, and prints the logs if the bot doesn't come back up.
 
 Only one copy of the bot can use a token at a time, so stop any local copy first with `Ctrl+C`.
 
@@ -71,17 +71,17 @@ checks that the process is running rather than that messages are getting through
 the VM:
 
 ```bash
-cd /opt/hl-wallet-tracker && sudo -u hltracker .venv/bin/python -m tracker.monitor --test
+cd /opt/hl-wallet-tracker && sudo -u hltracker /opt/hl-wallet-tracker/bin/hl-tracker-monitor --test
 ```
 
 **To test before deploying,** on your machine:
 
 ```bash
-.venv/Scripts/python -m pytest
+cargo test
 ```
 
 ```bash
-.venv/Scripts/python -m tracker
+cargo run --bin hl-tracker
 ```
 
 The second one runs the bot locally, so turn the VM's copy off first with `disable --now`, or it will conflict.
@@ -153,7 +153,7 @@ Each chat has its own wallet list and labels. If two chats track the same wallet
 
 **Binance lead traders**
 
-- Binance has no official API for following other traders, so `tracker/binance.py` uses the undocumented
+- Binance has no official API for following other traders, so `src/binance.rs` uses the undocumented
   endpoints behind binance.com's copy-trading pages. They can change or be blocked without warning.
 - Each trader's completed trades are checked every 15 s (`BINANCE_POLL_SECONDS`), one trader at a time,
   because bursts of requests get a "system busy" reply. The bot tracks up to 20 traders.
@@ -179,25 +179,29 @@ Each chat has its own wallet list and labels. If two chats track the same wallet
 - The bot is built for normal wallets. A market maker works, but it produces several long messages per
   batch and can hit Hyperliquid's REST rate limit, which leaves some orders without a type label.
 - `/orders` covers the main perp dex, spot and the `xyz` HIP-3 dex (see `OPEN_ORDER_DEXES` in
-  `tracker/hyperliquid.py`). Open orders on other HIP-3 dexes aren't listed, although their live order
+  `src/hyperliquid.rs`). Open orders on other HIP-3 dexes aren't listed, although their live order
   events and fills are reported.
 - `/positions` covers perps on the main dex and `xyz`. Spot balances and other HIP-3 dexes aren't included.
 
 ## Project layout
 
 ```
-tracker/
-  __main__.py     entry point (python -m tracker)
-  config.py       .env loading
-  bot.py          Telegram commands and sending
-  engine.py       per-wallet state, event detection, 5 s batching
-  hyperliquid.py  websocket + info API clients
-  formatting.py   message formatting
-  storage.py      SQLite wallet list
-  binance.py      Binance copy-trading lead traders: client and trade poller
-  monitor.py      Discord downtime alerts, run by a systemd timer
+src/
+  main.rs         entry point (hl-tracker)
+  lib.rs          library module root
+  config.rs       .env loading
+  telegram.rs     async Telegram Bot API client
+  bot.rs          Telegram commands, live chase cards, and notifications
+  engine.rs       per-wallet state, event detection, 5 s batching
+  hyperliquid.rs  websocket + info API clients
+  formatting.rs   message formatting, fill merging, scaled orders, chase cards
+  storage.rs      SQLite storage (bundled libsqlite3)
+  binance.rs      Binance copy-trading lead traders: client, poller, position snapshots
+  monitor_core.rs Discord downtime + disk check logic
+  bin/monitor.rs  Discord monitor entry point (hl-tracker-monitor)
+.github/workflows/build.yml  GitHub Actions Linux release build
 deploy/           systemd units and sync.sh
-tests/            engine, formatting and Telegram command tests
+tests/            integration test suite
 ```
 
 ## Ideas for later

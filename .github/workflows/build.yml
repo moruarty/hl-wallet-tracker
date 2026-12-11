@@ -1,0 +1,61 @@
+name: Build Linux Binaries
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: build-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binaries
+        run: cargo build --release --locked --bins
+
+      - name: Inspect binaries
+        run: |
+          ls -lh target/release/hl-tracker target/release/hl-tracker-monitor
+          ldd target/release/hl-tracker
+          ldd target/release/hl-tracker-monitor
+
+      - name: Publish binaries to rolling latest release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "${GITHUB_SHA}" > target/release/build.sha
+          git tag -f latest "${GITHUB_SHA}"
+          git push -f origin refs/tags/latest
+          if gh release view latest >/dev/null 2>&1; then
+            gh release edit latest --notes "Built from commit ${GITHUB_SHA}"
+            gh release upload latest \
+              target/release/hl-tracker \
+              target/release/hl-tracker-monitor \
+              target/release/build.sha \
+              --clobber
+          else
+            gh release create latest \
+              target/release/hl-tracker \
+              target/release/hl-tracker-monitor \
+              target/release/build.sha \
+              --title "Latest Linux x86_64 Build" \
+              --notes "Built from commit ${GITHUB_SHA}"
+          fi

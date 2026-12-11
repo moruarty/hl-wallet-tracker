@@ -1,4 +1,6 @@
 .env
+/target/
+/bin/
 .venv/
 venv/
 __pycache__/
