@@ -20,9 +20,10 @@ use crate::binance::{
 use crate::config::Config;
 use crate::engine::{Engine, OrderEvent};
 use crate::formatting::{
-    binance_link, filter_binance_trades, filter_hl_events, format_binance_positions,
-    format_binance_update, format_open_orders, format_order_details, format_positions,
-    format_update, html_escape, num, short_addr, wallet_link, CoinNames, LiveCard,
+    binance_link, extract_positions, filter_binance_trades, filter_hl_events,
+    format_binance_positions, format_binance_update, format_open_orders, format_order_details,
+    format_positions, format_update, html_escape, infer_position_from_fills, num, short_addr,
+    wallet_link, CoinNames, LiveCard, PositionContext, PositionSnapshot,
 };
 use crate::hyperliquid::{BoxFuture, HyperliquidInfo, InfoClient};
 use crate::storage::{Storage, TrackedWallet};
@@ -36,6 +37,7 @@ pub const MAX_BINANCE_TRADERS: usize = 20;
 pub const SHOW_ALL_PREFIX: &str = "all:";
 pub const MAX_SAVED_LISTS: usize = 200;
 pub const BINANCE_POSITIONS_CACHE_TTL_SECS: f64 = 30.0;
+pub const HL_POSITIONS_CACHE_TTL_SECS: f64 = 10.0;
 pub const LIVE_CARD_WINDOW_SECS: f64 = 180.0;
 pub const MAX_ACTIVE_CHASE_AGE_SECS: f64 = 24.0 * 3600.0;
 
@@ -100,6 +102,7 @@ impl Clock for SystemClock {
 }
 
 type CachedBinancePos = (f64, Vec<BinancePosition>, PositionsMeta, i64);
+type CachedHlPos = (f64, HashMap<String, PositionSnapshot>);
 type PosResult = Result<(Vec<BinancePosition>, PositionsMeta, i64), BinanceError>;
 
 struct InflightPos {
@@ -158,6 +161,7 @@ pub struct TrackerBot {
     saved_lists: Mutex<SavedLists>,
     last_msg_id: Mutex<HashMap<i64, i64>>,
     live_cards: Mutex<HashMap<(i64, String), LiveCard>>,
+    hl_pos_cache: Mutex<HashMap<String, CachedHlPos>>,
     binance_pos_cache: Mutex<HashMap<String, CachedBinancePos>>,
     binance_pos_inflight: Mutex<HashMap<String, Arc<InflightPos>>>,
 }
@@ -247,6 +251,7 @@ impl TrackerBot {
             saved_lists: Mutex::new(SavedLists::new(max_saved_lists)),
             last_msg_id: Mutex::new(HashMap::new()),
             live_cards: Mutex::new(HashMap::new()),
+            hl_pos_cache: Mutex::new(HashMap::new()),
             binance_pos_cache: Mutex::new(HashMap::new()),
             binance_pos_inflight: Mutex::new(HashMap::new()),
         });
@@ -530,6 +535,65 @@ impl TrackerBot {
 
     // ---- Notifications -------------------------------------------------------
 
+    async fn chase_positions(
+        &self,
+        address: &str,
+        force_refresh: bool,
+        chasing_coins: &[String],
+        fills: &[Value],
+    ) -> Option<PositionContext> {
+        let now = self.clock.now_mono();
+        if !force_refresh {
+            let cache = self.hl_pos_cache.lock().await;
+            if let Some((expires, map)) = cache.get(address) {
+                if *expires > now {
+                    return Some(PositionContext {
+                        positions: map.clone(),
+                        authoritative: true,
+                    });
+                }
+            }
+        }
+        match self.info.clearinghouse_states(address).await {
+            Ok(states) if !states.is_empty() => {
+                let mut map = extract_positions(&states);
+                for c in chasing_coins {
+                    if !map.contains_key(c) && c.contains(':') && !c.starts_with("xyz:") {
+                        if let Some(inferred) = infer_position_from_fills(c, fills) {
+                            map.insert(c.clone(), inferred);
+                        }
+                    }
+                }
+                self.hl_pos_cache.lock().await.insert(
+                    address.to_string(),
+                    (now + HL_POSITIONS_CACHE_TTL_SECS, map.clone()),
+                );
+                Some(PositionContext {
+                    positions: map,
+                    authoritative: true,
+                })
+            }
+            Ok(_) => None,
+            Err(e) => {
+                warn!("Could not load current positions for chase card ({address}): {e}");
+                let mut fallback = HashMap::new();
+                for c in chasing_coins {
+                    if let Some(inferred) = infer_position_from_fills(c, fills) {
+                        fallback.insert(c.clone(), inferred);
+                    }
+                }
+                if fallback.is_empty() {
+                    None
+                } else {
+                    Some(PositionContext {
+                        positions: fallback,
+                        authoritative: false,
+                    })
+                }
+            }
+        }
+    }
+
     pub async fn notify(&self, address: &str, fills: &[Value], orders: &[OrderEvent]) {
         let now = self.clock.now_mono();
         let now_epoch = self.clock.now_epoch();
@@ -549,6 +613,7 @@ impl TrackerBot {
         }
 
         let coin_names = self.coin_names.read().await.clone();
+        let mut fetched_positions: Option<Option<PositionContext>> = None;
 
         for w in self.storage.all() {
             if w.address != address || !self.cfg.allowed_chat_ids.contains(&w.chat_id) {
@@ -633,7 +698,23 @@ impl TrackerBot {
                 if card.is_empty() {
                     continue;
                 }
-                let mut pages = card.format(&w.label, address, &coin_names);
+                let pos_ctx = if card.has_any_chase() {
+                    if fetched_positions.is_none() {
+                        let chasing_coins = card.chasing_coins();
+                        let mut all_fills: Vec<Value> = fills.to_vec();
+                        for (_, cs) in &card.coins {
+                            all_fills.extend(cs.fills.iter().cloned());
+                        }
+                        let loaded = self
+                            .chase_positions(address, !fills.is_empty(), &chasing_coins, &all_fills)
+                            .await;
+                        fetched_positions = Some(loaded);
+                    }
+                    fetched_positions.as_ref().and_then(|o| o.as_ref())
+                } else {
+                    None
+                };
+                let mut pages = card.format(&w.label, address, &coin_names, pos_ctx);
                 if pages.len() == 1 {
                     if can_edit {
                         if self
@@ -650,7 +731,7 @@ impl TrackerBot {
                         if card.is_empty() {
                             continue;
                         }
-                        pages = card.format(&w.label, address, &coin_names);
+                        pages = card.format(&w.label, address, &coin_names, pos_ctx);
                     }
                     if let Some(sent) = self.send(w.chat_id, &pages[0], 3, None).await {
                         if sent.message_id > 0 {

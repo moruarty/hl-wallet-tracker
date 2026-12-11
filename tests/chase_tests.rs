@@ -585,3 +585,240 @@ fn opens_existing_python_sqlite_db_and_migrates_legacy_chase_table() {
         )
         .is_some());
 }
+
+fn hl_state(positions: &[Value]) -> Value {
+    let asset_positions: Vec<Value> = positions
+        .iter()
+        .map(|p| json!({ "type": "oneWay", "position": p }))
+        .collect();
+    json!({
+        "marginSummary": { "accountValue": "10000" },
+        "assetPositions": asset_positions,
+    })
+}
+
+fn hl_pos(coin: &str, szi: &str, entry_px: &str, value: &str, pnl: &str) -> Value {
+    json!({
+        "coin": coin,
+        "szi": szi,
+        "entryPx": entry_px,
+        "positionValue": value,
+        "unrealizedPnl": pnl,
+        "returnOnEquity": "0.01",
+        "leverage": { "type": "cross", "value": 10 },
+    })
+}
+
+#[tokio::test]
+async fn chase_shows_remaining_progress_and_current_position_for_opening_and_caching() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = setup_chase(dir.path());
+    *h.info.states.lock().unwrap() = vec![hl_state(&[hl_pos(
+        "AAVE",
+        "-15.4",
+        "89.006",
+        "1370.69",
+        "12.34",
+    )])];
+
+    // Opening short chase: 15.4 filled, 40.72 still resting
+    h.bot
+        .notify(
+            WALLET,
+            &[fill(1, 1, "15.4", "89.006", "AAVE")],
+            &[
+                ev("canceled", 1, "56.12", "89.05", "AAVE"),
+                ev("new", 2, "40.72", "89", "AAVE"),
+            ],
+        )
+        .await;
+
+    let first = &h.tg.all_sent()[0].text;
+    assert!(first.contains("🔄 Chasing <b>AAVE</b>"));
+    assert!(first.contains("📊 Chase: <b>15.4 / 56.12 AAVE</b> filled (27%) · <b>40.72 AAVE</b> left ($3,624.08)"));
+    assert!(first.contains("<u>Current position</u>"));
+    assert!(first.contains("🔴 <b>Short 15.4 AAVE</b> · <b>$1,370.69</b> · Entry <b>89.006</b> · 🟢 PnL <b>+12.34</b>"));
+    assert_eq!(h.info.state_calls.lock().unwrap().len(), 1);
+
+    // Rapid order-only reprice 5s later -> reuses 10s cached clearinghouse state (no extra REST call!)
+    h.clock.advance(5.0);
+    h.bot
+        .notify(
+            WALLET,
+            &[],
+            &[
+                ev("canceled", 2, "40.72", "89", "AAVE"),
+                ev("new", 3, "40.72", "88.9", "AAVE"),
+            ],
+        )
+        .await;
+    assert_eq!(h.info.state_calls.lock().unwrap().len(), 1);
+    let second = &h.tg.all_edited()[0].text;
+    assert!(second.contains("<b>40.72 AAVE</b> left ($3,620.01)"));
+    assert!(second.contains("🔴 <b>Short 15.4 AAVE</b>"));
+
+    // New fill arrives 2s later -> forces fresh clearinghouse lookup immediately!
+    h.clock.advance(2.0);
+    *h.info.states.lock().unwrap() = vec![hl_state(&[hl_pos(
+        "AAVE",
+        "-56.12",
+        "88.93",
+        "4990.75",
+        "-4.5",
+    )])];
+    h.bot
+        .notify(WALLET, &[fill(2, 3, "40.72", "88.9", "AAVE")], &[])
+        .await;
+    assert_eq!(h.info.state_calls.lock().unwrap().len(), 2);
+    let third = &h.tg.all_edited()[1].text;
+    assert!(third.contains("📊 Chase: <b>56.12 AAVE</b> filled (100% · 0 left)"));
+    assert!(third.contains("🔴 <b>Short 56.12 AAVE</b> · <b>$4,990.75</b> · Entry <b>88.93</b> · 🔴 PnL <b>-4.5</b>"));
+}
+
+#[tokio::test]
+async fn closing_chase_shows_unfilled_on_early_cancel_and_flat_when_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = setup_chase(dir.path());
+    *h.info.states.lock().unwrap() = vec![hl_state(&[hl_pos(
+        "AAVE",
+        "64.6",
+        "85.5",
+        "5781.7",
+        "255.17",
+    )])];
+
+    // Closing a Long 100 AAVE: 35.4 filled, 64.6 still resting on reduce-only limit
+    let close_fill = hl_fill(1, 1, "AAVE", "35.4", "89.5", "A", "Close Long", 1, "141.6");
+    h.bot
+        .notify(
+            WALLET,
+            &[close_fill],
+            &[
+                ev("canceled", 1, "100", "89.6", "AAVE"),
+                ev("new", 2, "64.6", "89.45", "AAVE"),
+            ],
+        )
+        .await;
+    let t1 = &h.tg.all_sent()[0].text;
+    assert!(t1.contains("📊 Chase: <b>35.4 / 100 AAVE</b> filled (35%) · <b>64.6 AAVE</b> left ($5,778.47)"));
+    assert!(t1.contains("🟢 <b>Long 64.6 AAVE</b> · <b>$5,781.7</b> · Entry <b>85.5</b> · 🟢 PnL <b>+255.17</b>"));
+
+    // Trader cancels the remaining 64.6 AAVE without fully closing!
+    h.bot
+        .notify(WALLET, &[], &[ev("canceled", 2, "64.6", "89.45", "AAVE")])
+        .await;
+    let t2 = &h.tg.all_edited()[0].text;
+    assert!(t2.contains("❌ Limit order canceled · <b>64.6 AAVE</b> unfilled · $5,778.47"));
+    assert!(t2.contains("📊 Chase: <b>35.4 / 100 AAVE</b> filled (35%) · <b>64.6 AAVE</b> unfilled ($5,778.47)"));
+    assert!(t2.contains("🟢 <b>Long 64.6 AAVE</b>"));
+
+    // Trader resumes and finishes closing the remaining 64.6 -> position is now Flat!
+    *h.info.states.lock().unwrap() = vec![hl_state(&[])];
+    h.bot
+        .notify(WALLET, &[], &[ev("new", 3, "64.6", "89.4", "AAVE")])
+        .await;
+    let final_close = hl_fill(2, 3, "AAVE", "64.6", "89.4", "A", "Close Long", 2, "251.94");
+    h.bot.notify(WALLET, &[final_close], &[]).await;
+    let edits = h.tg.all_edited();
+    let t4 = &edits.last().unwrap().text;
+    assert!(t4.contains("📊 Chase: <b>100 AAVE</b> filled (100% · 0 left)"));
+    assert!(t4.contains("<u>Current position</u>"));
+    assert!(t4.contains("⚪ <b>AAVE</b>: Flat"));
+}
+
+#[tokio::test]
+async fn interrupted_chase_preserves_remaining_size_notional_and_legacy_string_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = setup_chase(dir.path());
+    *h.info.states.lock().unwrap() = vec![hl_state(&[hl_pos(
+        "AAVE",
+        "-14",
+        "100",
+        "1400",
+        "0",
+    )])];
+
+    // Batch 1: 10 filled, 10 resting @ 100
+    h.bot
+        .notify(
+            WALLET,
+            &[fill(1, 1, "10", "100", "AAVE")],
+            &[
+                ev("canceled", 1, "20", "101", "AAVE"),
+                ev("new", 2, "10", "100", "AAVE"),
+            ],
+        )
+        .await;
+    // Interruption in chat
+    simulate_chat_message(&h, 30).await;
+    // Batch 2: partial fill 4 of the remaining 10 -> 6 left ($600)
+    h.bot
+        .notify(WALLET, &[fill(2, 2, "4", "100", "AAVE")], &[])
+        .await;
+
+    let post = &h.tg.all_sent()[1].text;
+    assert!(post.contains("📊 Chase: <b>14 / 20 AAVE</b> filled (70%) · <b>6 AAVE</b> left ($600)"));
+    assert!(post.contains("🔴 <b>Short 14 AAVE</b>"));
+
+    // Legacy string active_oids format from v2.0.0 still deserializes cleanly
+    let legacy = hl_wallet_tracker::formatting::CoinChaseState::from_session(
+        "AAVE",
+        &json!({
+            "reprices": 2,
+            "active_oids": { "99": "12.5" },
+            "fills": [],
+        }),
+    );
+    assert!(legacy.has_active_limit());
+    let prog = legacy
+        .format_chase_progress(&hl_wallet_tracker::formatting::CoinNames::new())
+        .unwrap();
+    assert!(prog.contains("0 / 12.5 AAVE") && prog.contains("12.5 AAVE</b> left"));
+}
+
+#[tokio::test]
+async fn chase_position_falls_back_to_fill_start_position_on_api_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = setup_chase(dir.path());
+    *h.info.fail_states.lock().unwrap() = Some("timeout".to_string());
+
+    // Start short -10, open short another 15 -> inferred Short 25 AAVE
+    let mut f = fill(1, 1, "15", "100", "AAVE");
+    f["startPosition"] = json!("-10");
+    h.bot
+        .notify(
+            WALLET,
+            &[f],
+            &[
+                ev("canceled", 1, "30", "101", "AAVE"),
+                ev("new", 2, "15", "100", "AAVE"),
+            ],
+        )
+        .await;
+
+    let text = &h.tg.all_sent()[0].text;
+    assert!(text.contains("<u>Current position</u>"));
+    assert!(text.contains("🔴 <b>Short 25 AAVE</b> · <b>$2,500</b>"));
+}
+
+#[tokio::test]
+async fn non_chase_updates_do_not_fetch_positions_or_add_chase_sections() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = setup_chase(dir.path());
+    *h.info.states.lock().unwrap() = vec![hl_state(&[hl_pos(
+        "AAVE",
+        "-5",
+        "100",
+        "500",
+        "0",
+    )])];
+
+    h.bot
+        .notify(WALLET, &[fill(1, 1, "5", "100", "AAVE")], &[])
+        .await;
+
+    assert!(h.info.state_calls.lock().unwrap().is_empty());
+    let text = &h.tg.all_sent()[0].text;
+    assert!(!text.contains("Current position"));
+    assert!(!text.contains("📊 Chase:"));
+}

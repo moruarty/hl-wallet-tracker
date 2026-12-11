@@ -1168,6 +1168,145 @@ pub fn is_plain_limit(e: &OrderEvent) -> bool {
 }
 
 #[derive(Debug, Clone)]
+pub struct PositionSnapshot {
+    pub coin: String,
+    pub szi: Decimal,
+    pub entry_px: Option<Decimal>,
+    pub position_value: Option<Decimal>,
+    pub unrealized_pnl: Option<Decimal>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PositionContext {
+    pub positions: HashMap<String, PositionSnapshot>,
+    /// True when backed by clearinghouseState (so absent main/xyz perp coins are known to be Flat).
+    pub authoritative: bool,
+}
+
+pub fn extract_positions(states: &[Value]) -> HashMap<String, PositionSnapshot> {
+    let mut out = HashMap::new();
+    for state in states {
+        if let Some(arr) = state.get("assetPositions").and_then(Value::as_array) {
+            for entry in arr {
+                if let Some(pos) = entry.get("position") {
+                    let coin = pos.get("coin").and_then(Value::as_str).unwrap_or("");
+                    if coin.is_empty() {
+                        continue;
+                    }
+                    let szi = pos.get("szi").map(dec_val).unwrap_or(Decimal::ZERO);
+                    if szi.is_zero() {
+                        continue;
+                    }
+                    let entry_px = pos
+                        .get("entryPx")
+                        .filter(|v| !v.is_null())
+                        .map(dec_val)
+                        .filter(|d| !d.is_zero());
+                    let position_value = pos
+                        .get("positionValue")
+                        .filter(|v| !v.is_null())
+                        .map(dec_val);
+                    let unrealized_pnl = pos
+                        .get("unrealizedPnl")
+                        .filter(|v| !v.is_null())
+                        .map(dec_val);
+                    out.insert(
+                        coin.to_string(),
+                        PositionSnapshot {
+                            coin: coin.to_string(),
+                            szi,
+                            entry_px,
+                            position_value,
+                            unrealized_pnl,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn infer_position_from_fills(coin: &str, fills: &[Value]) -> Option<PositionSnapshot> {
+    // Spot symbols don't carry perp signed positions.
+    if coin.starts_with('@') || coin.contains('/') {
+        return None;
+    }
+    let latest = fills
+        .iter()
+        .filter(|f| {
+            f.get("coin").and_then(Value::as_str) == Some(coin)
+                && f.get("startPosition")
+                    .and_then(|v| v.as_str().or(None))
+                    .is_some()
+        })
+        .max_by_key(|f| {
+            (
+                f.get("time").and_then(Value::as_i64).unwrap_or(0),
+                f.get("tid").and_then(Value::as_i64).unwrap_or(0),
+            )
+        })?;
+    let start = latest.get("startPosition").map(dec_val)?;
+    let sz = latest.get("sz").map(dec_val)?;
+    let side = latest.get("side").and_then(Value::as_str).unwrap_or("");
+    let delta = if side == "B" { sz } else { -sz };
+    let end = start + delta;
+    let px = latest.get("px").map(dec_val).filter(|d| !d.is_zero());
+    let position_value = if !end.is_zero() {
+        px.map(|p| end.abs() * p)
+    } else {
+        None
+    };
+    Some(PositionSnapshot {
+        coin: coin.to_string(),
+        szi: end,
+        entry_px: None,
+        position_value,
+        unrealized_pnl: None,
+    })
+}
+
+fn is_covered_perp_coin(coin: &str) -> bool {
+    if coin.is_empty() || coin.starts_with('@') || coin.contains('/') {
+        return false;
+    }
+    !coin.contains(':') || coin.starts_with("xyz:")
+}
+
+pub fn format_position_compact(
+    coin: &str,
+    pos: Option<&PositionSnapshot>,
+    coin_names: &CoinNames,
+) -> String {
+    let label = html_escape(coin_names.resolve(coin));
+    let Some(p) = pos.filter(|p| !p.szi.is_zero()) else {
+        return format!("⚪ <b>{label}</b>: Flat");
+    };
+    let icon = if p.szi > Decimal::ZERO { "🟢" } else { "🔴" };
+    let dir = if p.szi > Decimal::ZERO {
+        "Long"
+    } else {
+        "Short"
+    };
+    let mut parts = vec![format!(
+        "{icon} <b>{dir} {} {label}</b>",
+        num(p.szi.abs(), None)
+    )];
+    if let Some(val) = p.position_value {
+        if val > Decimal::ZERO {
+            parts.push(format!("<b>${}</b>", num(val, Some(2))));
+        }
+    }
+    if let Some(entry) = p.entry_px {
+        parts.push(format!("Entry <b>{}</b>", price_fmt(entry)));
+    }
+    if let Some(pnl) = p.unrealized_pnl {
+        parts.push(format_pnl(pnl));
+    }
+    parts.join(" · ")
+}
+
+#[derive(Debug, Clone)]
 pub struct PriorFillSummary {
     pub sz: Decimal,
     pub notional: Decimal,
@@ -1176,12 +1315,34 @@ pub struct PriorFillSummary {
 }
 
 #[derive(Debug, Clone)]
+pub struct ActiveOidInfo {
+    pub sz: Decimal,
+    pub px: Option<Decimal>,
+    pub side: Option<String>,
+}
+
+fn remaining_order_sz(e: &OrderEvent) -> Decimal {
+    e.order
+        .get("sz")
+        .map(dec_val)
+        .filter(|d| *d > Decimal::ZERO)
+        .unwrap_or_else(|| Decimal::from_str(event_size_str(e)).unwrap_or(Decimal::ZERO))
+}
+
+fn order_limit_px(e: &OrderEvent) -> Option<Decimal> {
+    e.order
+        .get("limitPx")
+        .map(dec_val)
+        .filter(|d| *d > Decimal::ZERO)
+}
+
+#[derive(Debug, Clone)]
 pub struct CoinChaseState {
     pub coin: String,
     pub fills: Vec<Value>,
     pub prior_fills: HashMap<(String, String, bool), PriorFillSummary>,
     pub active_limits: Vec<(i64, OrderEvent)>,
-    pub inherited_active_oids: HashMap<i64, Decimal>,
+    pub inherited_active_oids: HashMap<i64, ActiveOidInfo>,
     pub last_canceled: Vec<(String, Vec<OrderEvent>)>,
     pub recent_canceled_sides: HashSet<String>,
     pub other_orders: Vec<OrderEvent>,
@@ -1239,9 +1400,25 @@ impl CoinChaseState {
         if let Some(obj) = data.get("active_oids").and_then(Value::as_object) {
             for (k, v) in obj {
                 if let Ok(oid) = k.parse::<i64>() {
-                    let sz = dec_val(v);
-                    if sz > Decimal::ZERO {
-                        active_oids.insert(oid, sz);
+                    let info = if let Some(inner) = v.as_object() {
+                        ActiveOidInfo {
+                            sz: inner.get("sz").map(dec_val).unwrap_or(Decimal::ZERO),
+                            px: inner.get("px").map(dec_val).filter(|d| *d > Decimal::ZERO),
+                            side: inner
+                                .get("side")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string),
+                        }
+                    } else {
+                        ActiveOidInfo {
+                            sz: dec_val(v),
+                            px: None,
+                            side: None,
+                        }
+                    };
+                    if info.sz > Decimal::ZERO {
+                        active_oids.insert(oid, info);
                     }
                 }
             }
@@ -1292,16 +1469,30 @@ impl CoinChaseState {
                 });
         }
         let mut active_oids = serde_json::Map::new();
-        for (oid, sz) in &self.inherited_active_oids {
-            if *sz > Decimal::ZERO {
-                active_oids.insert(oid.to_string(), Value::String(sz.to_string()));
+        for (oid, info) in &self.inherited_active_oids {
+            if info.sz > Decimal::ZERO {
+                active_oids.insert(
+                    oid.to_string(),
+                    json!({
+                        "sz": info.sz.to_string(),
+                        "px": info.px.map(|p| p.to_string()),
+                        "side": info.side,
+                    }),
+                );
             }
         }
         for (oid, ev) in &self.active_limits {
-            active_oids.insert(
-                oid.to_string(),
-                Value::String(event_size_str(ev).to_string()),
-            );
+            let sz = remaining_order_sz(ev);
+            if sz > Decimal::ZERO {
+                active_oids.insert(
+                    oid.to_string(),
+                    json!({
+                        "sz": sz.to_string(),
+                        "px": order_limit_px(ev).map(|p| p.to_string()),
+                        "side": ev.side(),
+                    }),
+                );
+            }
         }
         let mut rcs: Vec<String> = self.recent_canceled_sides.iter().cloned().collect();
         rcs.sort();
@@ -1404,8 +1595,8 @@ impl CoinChaseState {
                     }
                 }
                 if let Some(cur) = self.inherited_active_oids.get_mut(&oid) {
-                    *cur -= filled_sz;
-                    if *cur <= Decimal::ZERO {
+                    cur.sz -= filled_sz;
+                    if cur.sz <= Decimal::ZERO {
                         self.inherited_active_oids.remove(&oid);
                     }
                 }
@@ -1549,7 +1740,30 @@ impl CoinChaseState {
                     } else {
                         "Limit order".to_string()
                     };
-                    lines.push(format!("❌ {lbl} canceled <i>(repriced {}×)</i>", self.reprices));
+                    let mut canceled_sz = Decimal::ZERO;
+                    let mut canceled_notional = Decimal::ZERO;
+                    for e in &canceled_all {
+                        let sz = remaining_order_sz(e);
+                        canceled_sz += sz;
+                        if let Some(px) = order_limit_px(e) {
+                            canceled_notional += sz * px;
+                        }
+                    }
+                    if canceled_sz > Decimal::ZERO {
+                        let coin_lbl = html_escape(coin_names.resolve(&self.coin));
+                        let not_part = if canceled_notional > Decimal::ZERO {
+                            format!(" · ${}", num(canceled_notional, Some(2)))
+                        } else {
+                            String::new()
+                        };
+                        lines.push(format!(
+                            "❌ {lbl} canceled · <b>{} {coin_lbl}</b> unfilled{not_part} <i>(repriced {}×)</i>",
+                            num(canceled_sz, None),
+                            self.reprices
+                        ));
+                    } else {
+                        lines.push(format!("❌ {lbl} canceled <i>(repriced {}×)</i>", self.reprices));
+                    }
                 } else {
                     for e in &canceled_all {
                         lines.push(format!(
@@ -1578,6 +1792,130 @@ impl CoinChaseState {
             }
         }
         lines
+    }
+
+    pub fn format_chase_progress(&self, coin_names: &CoinNames) -> Option<String> {
+        if !self.is_chasing() {
+            return None;
+        }
+        let chase_side: Option<&str> = self
+            .active_limits
+            .first()
+            .map(|(_, e)| e.side())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.inherited_active_oids
+                    .values()
+                    .find_map(|i| i.side.as_deref())
+            })
+            .or_else(|| {
+                self.last_canceled
+                    .first()
+                    .map(|(s, _)| s.as_str())
+                    .filter(|s| !s.is_empty())
+            });
+
+        let mut filled_sz = Decimal::ZERO;
+        for ((side, _, _), prior) in &self.prior_fills {
+            if chase_side.is_none() || chase_side == Some(side.as_str()) {
+                filled_sz += prior.sz;
+            }
+        }
+        for g in aggregate_fills(&self.fills) {
+            if chase_side.is_none() || chase_side == Some(g.side.as_str()) {
+                filled_sz += g.sz;
+            }
+        }
+
+        let mut active_rem_sz = Decimal::ZERO;
+        let mut active_rem_notional = Decimal::ZERO;
+        for (_, ev) in &self.active_limits {
+            if chase_side.is_none() || chase_side == Some(ev.side()) {
+                let sz = remaining_order_sz(ev);
+                active_rem_sz += sz;
+                if let Some(px) = order_limit_px(ev) {
+                    active_rem_notional += sz * px;
+                }
+            }
+        }
+        for info in self.inherited_active_oids.values() {
+            if chase_side.is_none() || info.side.is_none() || info.side.as_deref() == chase_side {
+                active_rem_sz += info.sz;
+                if let Some(px) = info.px {
+                    active_rem_notional += info.sz * px;
+                }
+            }
+        }
+
+        let coin_lbl = html_escape(coin_names.resolve(&self.coin));
+        if active_rem_sz > Decimal::ZERO {
+            let total = filled_sz + active_rem_sz;
+            let not_part = if active_rem_notional > Decimal::ZERO {
+                format!(" (${})", num(active_rem_notional, Some(2)))
+            } else {
+                String::new()
+            };
+            if filled_sz > Decimal::ZERO {
+                let pct = ((filled_sz * Decimal::from(100)) / total).round_dp(0);
+                return Some(format!(
+                    "📊 Chase: <b>{} / {} {coin_lbl}</b> filled ({pct}%) · <b>{} {coin_lbl}</b> left{not_part}",
+                    num(filled_sz, None),
+                    num(total, None),
+                    num(active_rem_sz, None),
+                ));
+            }
+            return Some(format!(
+                "📊 Chase: <b>0 / {} {coin_lbl}</b> filled · <b>{} {coin_lbl}</b> left{not_part}",
+                num(total, None),
+                num(active_rem_sz, None),
+            ));
+        }
+
+        let mut canceled_rem_sz = Decimal::ZERO;
+        let mut canceled_rem_notional = Decimal::ZERO;
+        for (side, evs) in &self.last_canceled {
+            if chase_side.is_none() || chase_side == Some(side.as_str()) {
+                for ev in evs {
+                    let sz = remaining_order_sz(ev);
+                    canceled_rem_sz += sz;
+                    if let Some(px) = order_limit_px(ev) {
+                        canceled_rem_notional += sz * px;
+                    }
+                }
+            }
+        }
+
+        if canceled_rem_sz > Decimal::ZERO {
+            let total = filled_sz + canceled_rem_sz;
+            let not_part = if canceled_rem_notional > Decimal::ZERO {
+                format!(" (${})", num(canceled_rem_notional, Some(2)))
+            } else {
+                String::new()
+            };
+            if filled_sz > Decimal::ZERO {
+                let pct = ((filled_sz * Decimal::from(100)) / total).round_dp(0);
+                return Some(format!(
+                    "📊 Chase: <b>{} / {} {coin_lbl}</b> filled ({pct}%) · <b>{} {coin_lbl}</b> unfilled{not_part}",
+                    num(filled_sz, None),
+                    num(total, None),
+                    num(canceled_rem_sz, None),
+                ));
+            }
+            return Some(format!(
+                "📊 Chase: <b>0 / {} {coin_lbl}</b> filled · <b>{} {coin_lbl}</b> unfilled{not_part}",
+                num(total, None),
+                num(canceled_rem_sz, None),
+            ));
+        }
+
+        if filled_sz > Decimal::ZERO {
+            return Some(format!(
+                "📊 Chase: <b>{} {coin_lbl}</b> filled (100% · 0 left)",
+                num(filled_sz, None),
+            ));
+        }
+
+        None
     }
 }
 
@@ -1661,7 +1999,25 @@ impl LiveCard {
         chased
     }
 
-    pub fn format(&self, label: &str, address: &str, coin_names: &CoinNames) -> Vec<String> {
+    pub fn has_any_chase(&self) -> bool {
+        self.coins.iter().any(|(_, cs)| cs.is_chasing())
+    }
+
+    pub fn chasing_coins(&self) -> Vec<String> {
+        self.coins
+            .iter()
+            .filter(|(_, cs)| cs.is_chasing())
+            .map(|(c, _)| c.clone())
+            .collect()
+    }
+
+    pub fn format(
+        &self,
+        label: &str,
+        address: &str,
+        coin_names: &CoinNames,
+        positions: Option<&PositionContext>,
+    ) -> Vec<String> {
         let mut header = wallet_link(label, address);
         let chasing_states: Vec<&CoinChaseState> = self
             .coins
@@ -1699,10 +2055,37 @@ impl LiveCard {
             .iter()
             .flat_map(|(_, cs)| cs.format_orders(coin_names, multi))
             .collect();
+        let progress_lines: Vec<String> = self
+            .coins
+            .iter()
+            .filter_map(|(_, cs)| cs.format_chase_progress(coin_names))
+            .collect();
         if !order_lines.is_empty() {
             lines.push(String::new());
             lines.push("<u>Orders</u>".to_string());
             lines.extend(order_lines);
+            lines.extend(progress_lines);
+        } else if !progress_lines.is_empty() {
+            lines.push(String::new());
+            lines.extend(progress_lines);
+        }
+
+        if let Some(pos_ctx) = positions {
+            if !chasing_states.is_empty() {
+                let mut pos_lines = Vec::new();
+                for cs in &chasing_states {
+                    if let Some(snap) = pos_ctx.positions.get(&cs.coin) {
+                        pos_lines.push(format_position_compact(&cs.coin, Some(snap), coin_names));
+                    } else if pos_ctx.authoritative && is_covered_perp_coin(&cs.coin) {
+                        pos_lines.push(format_position_compact(&cs.coin, None, coin_names));
+                    }
+                }
+                if !pos_lines.is_empty() {
+                    lines.push(String::new());
+                    lines.push("<u>Current position</u>".to_string());
+                    lines.extend(pos_lines);
+                }
+            }
         }
         split_message(&lines)
     }
