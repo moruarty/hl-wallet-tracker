@@ -1,4 +1,5 @@
 """SQLite storage for which chat tracks which wallet."""
+import json
 import os
 import sqlite3
 from dataclasses import dataclass
@@ -103,6 +104,17 @@ class Storage:
                 avg_cost TEXT,
                 update_time INTEGER NOT NULL,
                 PRIMARY KEY (portfolio_id, position_id)
+            )"""
+        )
+        # Active Hyperliquid chase sessions; auto-pruned once idle so the table stays near-empty.
+        self._db.execute(
+            """CREATE TABLE IF NOT EXISTS hl_chase_state (
+                chat_id INTEGER NOT NULL,
+                address TEXT NOT NULL,
+                coin TEXT NOT NULL,
+                state_json TEXT NOT NULL,
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (chat_id, address, coin)
             )"""
         )
         self._db.commit()
@@ -342,6 +354,7 @@ class Storage:
         for w in removed:
             self._db.execute("DELETE FROM tracked WHERE chat_id=? AND address=?", (chat_id, w.address))
             self._db.execute("DELETE FROM muted_tickers WHERE chat_id=? AND target=?", (chat_id, w.address))
+            self._db.execute("DELETE FROM hl_chase_state WHERE chat_id=? AND address=?", (chat_id, w.address))
         self._db.commit()
         return removed
 
@@ -420,3 +433,37 @@ class Storage:
             (chat_id, val),
         )
         self._db.commit()
+
+    # ---- Active Hyperliquid chase sessions (ephemeral, auto-pruned) ----------
+    def get_chase_state(self, chat_id: int, address: str, coin: str, min_updated_at: float) -> dict | None:
+        row = self._db.execute(
+            "SELECT state_json, updated_at FROM hl_chase_state WHERE chat_id=? AND address=? AND coin=?",
+            (chat_id, address, coin),
+        ).fetchone()
+        if not row or row[1] < min_updated_at:
+            return None
+        try:
+            return json.loads(row[0])
+        except ValueError:
+            return None
+
+    def save_chase_state(self, chat_id: int, address: str, coin: str, state: dict, updated_at: float) -> None:
+        self._db.execute(
+            "INSERT INTO hl_chase_state(chat_id, address, coin, state_json, updated_at) VALUES(?,?,?,?,?) "
+            "ON CONFLICT(chat_id, address, coin) DO UPDATE SET "
+            "state_json=excluded.state_json, updated_at=excluded.updated_at",
+            (chat_id, address, coin, json.dumps(state), updated_at),
+        )
+        self._db.commit()
+
+    def delete_chase_state(self, chat_id: int, address: str, coin: str) -> None:
+        self._db.execute(
+            "DELETE FROM hl_chase_state WHERE chat_id=? AND address=? AND coin=?",
+            (chat_id, address, coin),
+        )
+        self._db.commit()
+
+    def prune_chase_states(self, cutoff_epoch: float) -> int:
+        cur = self._db.execute("DELETE FROM hl_chase_state WHERE updated_at < ?", (cutoff_epoch,))
+        self._db.commit()
+        return cur.rowcount

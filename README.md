@@ -100,12 +100,14 @@ the same coin and direction are merged into one line, so a burst of orders or pa
 A market order shows only as its fill. IOC and post-only orders rejected on arrival are hidden, because
 they never rested on the book.
 
-**Live chase updates:** when a wallet repeatedly reprices or fills on the same coin within a 3-minute
-rolling window and no other message has been posted in the chat, the bot edits its latest message in place —
-accumulating fills into one total, labelling repriced activity as `🔄 Chasing` / `🔄 Chase`, and keeping
-only the current resting limit order with a reprice count. Plain limit orders placed and canceled within
-the same 5-second batch without filling are suppressed. Any new chat message (from a member or another alert)
-starts a fresh message.
+**Live chase updates:** when a wallet repeatedly reprices or fills (even across multiple coins at once)
+within a 3-minute rolling window and no other message has been posted in the chat, the bot edits its latest
+message for that wallet in place — accumulating fills per coin, labelling repriced activity as `🔄 Chasing` /
+`🔄 Chase`, and keeping only the current resting limit order(s) with a reprice count. Plain limit orders
+placed and canceled within the same 5-second batch without filling are suppressed. Active chase state is
+temporarily stored in SQLite (and auto-pruned once idle for 3 minutes), so if someone messages in the chat
+(or the bot restarts), the fresh message still carries the chase label, reprice count, and cumulative
+`Chase total`.
 
 **Scaled orders:** 3 or more similar limit orders in a list become one line with the size-weighted
 average price, price range and total size. A **Show all orders** button sends the full list. Orders are

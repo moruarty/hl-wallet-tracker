@@ -527,17 +527,68 @@ def _is_plain_limit(e: OrderEvent) -> bool:
 
 
 @dataclass
-class LiveCard:
-    """In-place live activity card for one (chat, wallet, coin), collapsing chase order reprices."""
+class CoinChaseState:
+    """Per-coin state inside a LiveCard, collapsing chase order reprices and blinks."""
     coin: str
-    message_id: int = 0
-    updated_at: float = 0.0
     fills: list[dict] = field(default_factory=list)
+    prior_fills: dict[tuple[str, str, bool], dict] = field(default_factory=dict)
     active_limits: dict[int, OrderEvent] = field(default_factory=dict)
     last_canceled: dict[str, list[OrderEvent]] = field(default_factory=dict)  # side -> canceled plain limits
     recent_canceled_sides: set[str] = field(default_factory=set)
     other_orders: list[OrderEvent] = field(default_factory=list)  # triggers, rejections, etc.
     reprices: int = 0
+    inherited_chase: bool = False
+
+    @classmethod
+    def from_session(cls, coin: str, data: dict) -> "CoinChaseState":
+        prior: dict[tuple[str, str, bool], dict] = {}
+        for item in data.get("fills") or []:
+            key = (item["side"], item["dir"], bool(item.get("liq")))
+            prior[key] = {
+                "sz": Decimal(str(item["sz"])),
+                "notional": Decimal(str(item["notional"])),
+                "pnl": Decimal(str(item.get("pnl", "0"))),
+                "count": int(item.get("count", 0)),
+            }
+        return cls(
+            coin=coin,
+            prior_fills=prior,
+            recent_canceled_sides=set(data.get("recent_canceled_sides") or ()),
+            reprices=int(data.get("reprices", 0)),
+            inherited_chase=True,
+        )
+
+    def to_session_dict(self) -> dict:
+        combined: dict[tuple[str, str, bool], dict] = {
+            k: dict(v) for k, v in self.prior_fills.items()
+        }
+        for g in _aggregate_fills(self.fills):
+            key = (g["side"], g["dir"], bool(g["liq"]))
+            cur = combined.get(key)
+            if cur is None:
+                combined[key] = {
+                    "sz": g["sz"], "notional": g["notional"], "pnl": g["pnl"], "count": g["count"],
+                }
+            else:
+                cur["sz"] += g["sz"]
+                cur["notional"] += g["notional"]
+                cur["pnl"] += g["pnl"]
+                cur["count"] += g["count"]
+        return {
+            "reprices": self.reprices,
+            "recent_canceled_sides": sorted(self.recent_canceled_sides),
+            "fills": [
+                {
+                    "side": side, "dir": dir_, "liq": liq,
+                    "sz": str(v["sz"]), "notional": str(v["notional"]),
+                    "pnl": str(v["pnl"]), "count": v["count"],
+                }
+                for (side, dir_, liq), v in combined.items() if v["sz"] > 0
+            ],
+        }
+
+    def is_chasing(self) -> bool:
+        return self.reprices > 0 or self.inherited_chase
 
     def is_empty(self) -> bool:
         return not (self.fills or self.active_limits or self.last_canceled or self.other_orders)
@@ -604,46 +655,127 @@ class LiveCard:
 
         self.other_orders.extend(others)
 
-    def format(self, label: str, address: str, coin_name) -> list[str]:
-        header = wallet_link(label, address)
-        if self.reprices > 0:
-            verb = "Chasing" if self.active_limits else "Chase"
-            header += f" · 🔄 {verb} <b>{html.escape(coin_name(self.coin))}</b>"
-        lines = [header]
-        agg = _aggregate_fills(self.fills)
-        if agg:
-            lines.append("")
-            lines.extend(format_fill(g, coin_name) for g in agg)
+    def format_fills(self, coin_name) -> list[str]:
+        out: list[str] = []
+        show_reprices_on_total = self.reprices > 0 and not self.active_limits and not self.last_canceled
+        for g in _aggregate_fills(self.fills):
+            block = format_fill(g, coin_name)
+            prior = self.prior_fills.get((g["side"], g["dir"], bool(g["liq"])))
+            if prior and prior["sz"] > 0:
+                tot_sz = prior["sz"] + g["sz"]
+                tot_notional = prior["notional"] + g["notional"]
+                tot_pnl = prior["pnl"] + g["pnl"]
+                tot_avg = tot_notional / tot_sz if tot_sz else Decimal(0)
+                parts = [
+                    f"Chase total: <b>{num(tot_sz)} {html.escape(coin_name(self.coin))}</b> "
+                    f"@ <b>{_price(tot_avg)}</b>",
+                    f"<b>${num(tot_notional, 2)}</b>",
+                ]
+                if tot_pnl != 0:
+                    parts.append(_pnl(tot_pnl))
+                if show_reprices_on_total:
+                    parts.append(f"repriced {self.reprices}×")
+                    show_reprices_on_total = False
+                block += "\n      <i>" + " · ".join(parts) + "</i>"
+            out.append(block)
+        return out
 
-        order_lines: list[str] = []
+    def format_orders(self, coin_name, multi_coin: bool) -> list[str]:
+        lines: list[str] = []
         active = list(self.active_limits.values())
         if active:
             for item in group_orders(active):
                 line = format_group(item, coin_name) if isinstance(item, OrderGroup) else format_order(item, coin_name)
-                if self.reprices > 0:
+                if self.is_chasing():
                     line = line.replace("📝 New ", "📝 ", 1)
-                order_lines.append(line)
+                lines.append(line)
             if self.reprices > 0:
-                order_lines[-1] += f" <i>(repriced {self.reprices}×)</i>"
+                lines[-1] += f" <i>(repriced {self.reprices}×)</i>"
         elif self.last_canceled:
             canceled_all = [e for events in self.last_canceled.values() for e in events]
             if self.reprices > 0:
-                if agg:
-                    order_lines.append(f"❌ Limit order canceled <i>(repriced {self.reprices}×)</i>")
+                if self.fills:
+                    label = f"{html.escape(coin_name(self.coin))} limit" if multi_coin else "Limit order"
+                    lines.append(f"❌ {label} canceled <i>(repriced {self.reprices}×)</i>")
                 else:
                     for e in canceled_all:
-                        order_lines.append(format_order(e, coin_name) + f" <i>(repriced {self.reprices}×)</i>")
+                        lines.append(format_order(e, coin_name) + f" <i>(repriced {self.reprices}×)</i>")
             else:
                 for item in group_orders(canceled_all):
-                    order_lines.append(
+                    lines.append(
                         format_group(item, coin_name) if isinstance(item, OrderGroup) else format_order(item, coin_name)
                     )
 
         if self.other_orders:
             for item in group_orders(self.other_orders):
-                order_lines.append(
+                lines.append(
                     format_group(item, coin_name) if isinstance(item, OrderGroup) else format_order(item, coin_name)
                 )
+        return lines
+
+
+@dataclass
+class LiveCard:
+    """In-place live activity card for one (chat, wallet), tracking one or more coins together."""
+    message_id: int = 0
+    updated_at: float = 0.0
+    coins: dict[str, CoinChaseState] = field(default_factory=dict)
+
+    def is_empty(self) -> bool:
+        return not any(not cs.is_empty() for cs in self.coins.values())
+
+    def apply(
+        self, fills: list[dict], orders: list[OrderEvent],
+        saved_sessions: dict[str, dict] | None = None,
+    ) -> dict[str, CoinChaseState]:
+        """Apply a batch grouped by coin. Returns coins whose state is an active chase to persist."""
+        fills_by_coin: dict[str, list[dict]] = defaultdict(list)
+        orders_by_coin: dict[str, list[OrderEvent]] = defaultdict(list)
+        seen_coins: list[str] = []
+        for f in fills:
+            c = f["coin"]
+            if c not in fills_by_coin and c not in orders_by_coin:
+                seen_coins.append(c)
+            fills_by_coin[c].append(f)
+        for e in orders:
+            c = e.order["coin"]
+            if c not in fills_by_coin and c not in orders_by_coin:
+                seen_coins.append(c)
+            orders_by_coin[c].append(e)
+
+        chased: dict[str, CoinChaseState] = {}
+        for c in seen_coins:
+            cs = self.coins.get(c)
+            if cs is None:
+                saved = saved_sessions.get(c) if saved_sessions else None
+                cs = CoinChaseState.from_session(c, saved) if saved else CoinChaseState(coin=c)
+            cs.apply(fills_by_coin.get(c, []), orders_by_coin.get(c, []))
+            if cs.is_chasing():
+                chased[c] = cs
+            if cs.is_empty():
+                self.coins.pop(c, None)
+            else:
+                self.coins[c] = cs
+        return chased
+
+    def format(self, label: str, address: str, coin_name) -> list[str]:
+        header = wallet_link(label, address)
+        chasing_states = [cs for cs in self.coins.values() if cs.is_chasing()]
+        if chasing_states:
+            verb = "Chasing" if any(cs.active_limits for cs in chasing_states) else "Chase"
+            names = ", ".join(html.escape(coin_name(cs.coin)) for cs in chasing_states)
+            header += f" · 🔄 {verb} <b>{names}</b>"
+
+        lines = [header]
+        fill_lines = [line for cs in self.coins.values() for line in cs.format_fills(coin_name)]
+        if fill_lines:
+            lines.append("")
+            lines.extend(fill_lines)
+
+        multi = len(self.coins) > 1
+        order_lines: list[str] = []
+        for cs in self.coins.values():
+            order_lines.extend(cs.format_orders(coin_name, multi))
 
         if order_lines:
             lines.append("")

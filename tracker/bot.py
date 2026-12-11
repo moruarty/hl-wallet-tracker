@@ -71,7 +71,7 @@ class TrackerBot:
         self._binance_pos_cache: dict[str, tuple[float, list[dict], dict, int]] = {}
         self._binance_pos_inflight: dict[str, tuple[asyncio.Task, list, list[str]]] = {}
         self._last_msg_id: dict[int, int] = {}
-        self._live_cards: dict[tuple[int, str, str], LiveCard] = {}
+        self._live_cards: dict[tuple[int, str], LiveCard] = {}
         self.app = (
             Application.builder()
             .token(cfg.bot_token)
@@ -122,6 +122,7 @@ class TrackerBot:
             BotCommand("chatid", "Show this chat's ID"),
             BotCommand("help", "Help"),
         ])
+        self.storage.prune_chase_states(time.time() - LIVE_CARD_WINDOW)
         self.engine.start()
         await self._sync()
         self._sync_binance()
@@ -156,6 +157,8 @@ class TrackerBot:
 
     async def notify(self, address: str, fills: list[dict], orders: list[OrderEvent]) -> None:
         now = time.monotonic()
+        now_epoch = time.time()
+        self.storage.prune_chase_states(now_epoch - LIVE_CARD_WINDOW)
         if len(self._live_cards) > 100:
             self._live_cards = {
                 k: c for k, c in self._live_cards.items() if now - c.updated_at <= LIVE_CARD_WINDOW
@@ -169,12 +172,23 @@ class TrackerBot:
             if not chat_fills and not chat_orders:
                 continue
 
-            details = format_order_details(w.label, address, chat_orders, self.coin_names)
-            coins = {f["coin"] for f in chat_fills} | {e.order["coin"] for e in chat_orders}
+            new_plain = {e.order["oid"] for e in chat_orders if e.kind == "new" and not (e.info or {}).get("isTrigger")}
+            can_plain = {
+                e.order["oid"] for e in chat_orders if e.kind == "canceled" and not (e.info or {}).get("isTrigger")
+            }
+            blinks = new_plain & can_plain
+            non_blink_orders = [
+                e for e in chat_orders if not (e.kind in ("new", "canceled") and e.order["oid"] in blinks)
+            ]
+            details = format_order_details(w.label, address, non_blink_orders, self.coin_names)
 
-            if len(coins) == 1 and not details:
-                coin = next(iter(coins))
-                key = (w.chat_id, address, coin)
+            if not details:
+                coins = {f["coin"] for f in chat_fills} | {e.order["coin"] for e in chat_orders}
+                saved_sessions = {
+                    c: s for c in coins
+                    if (s := self.storage.get_chase_state(w.chat_id, address, c, now_epoch - LIVE_CARD_WINDOW))
+                }
+                key = (w.chat_id, address)
                 existing = self._live_cards.get(key)
                 can_edit = (
                     existing is not None
@@ -182,8 +196,10 @@ class TrackerBot:
                     and existing.message_id == self._last_msg_id.get(w.chat_id)
                     and now - existing.updated_at <= LIVE_CARD_WINDOW
                 )
-                card = existing if can_edit else LiveCard(coin=coin)
-                card.apply(chat_fills, chat_orders)
+                card = existing if can_edit else LiveCard()
+                chased = card.apply(chat_fills, chat_orders, saved_sessions=saved_sessions)
+                for c, cs in chased.items():
+                    self.storage.save_chase_state(w.chat_id, address, c, cs.to_session_dict(), now_epoch)
                 if card.is_empty():
                     continue
                 pages = card.format(w.label, address, self.coin_names)
@@ -193,8 +209,8 @@ class TrackerBot:
                             card.updated_at = now
                             continue
                         # Edit failed (e.g. message was deleted); start fresh with just this batch.
-                        card = LiveCard(coin=coin)
-                        card.apply(chat_fills, chat_orders)
+                        card = LiveCard()
+                        card.apply(chat_fills, chat_orders, saved_sessions=saved_sessions)
                         if card.is_empty():
                             continue
                         pages = card.format(w.label, address, self.coin_names)

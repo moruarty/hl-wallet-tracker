@@ -31,8 +31,8 @@ def setup_bot(tmp_path):
     edited_msgs = []
 
     async def fake_send(chat_id, text, attempts=3, reply_markup=None):
-        msg_id = next_id[0]
-        next_id[0] += 1
+        msg_id = max(next_id[0], bot._last_msg_id.get(chat_id, 0) + 1)
+        next_id[0] = msg_id + 1
         sent_msgs.append((chat_id, msg_id, text))
         bot._note_message(chat_id, msg_id)
         return SimpleNamespace(message_id=msg_id)
@@ -190,3 +190,120 @@ def test_edit_message_treats_not_modified_as_success(tmp_path):
     edit_missing = AsyncMock(side_effect=BadRequest("Message to edit not found"))
     with patch.object(type(bot.app.bot), "edit_message_text", edit_missing):
         assert asyncio.run(bot._edit_message(ALLOWED, 10, "hi")) is False
+
+
+def test_multicoin_chase_and_continuity_after_chat_interruption(tmp_path):
+    bot, sent, edited = setup_bot(tmp_path)
+
+    async def go():
+        # 1. Wallet chases AAVE and fills 15.4 AAVE
+        await bot.notify(
+            WALLET,
+            [fill(1, 1, "15.4", "89.006", coin="AAVE")],
+            [ev("canceled", 1, "40.72", "89.05", coin="AAVE"), ev("new", 2, "40.72", "89", coin="AAVE")],
+        )
+        # 2. User runs a command / posts a message (message_id=20)
+        await bot._on_chat_message(
+            SimpleNamespace(effective_chat=SimpleNamespace(id=ALLOWED), effective_message=SimpleNamespace(message_id=20)),
+            None,
+        )
+        # 3. Same 5s batch has BOTH XMR and AAVE repricing/blinks -> ONE clean fresh multi-coin card!
+        await bot.notify(
+            WALLET,
+            [],
+            [
+                ev("new", 10, "6.392", "325.59", coin="XMR"),
+                ev("canceled", 2, "40.72", "89", coin="AAVE"),
+                ev("new", 11, "40.72", "88.977", coin="AAVE"),
+                ev("canceled", 10, "6.392", "325.59", coin="XMR"),
+                ev("new", 12, "6.392", "325.53", coin="XMR"),
+                ev("canceled", 11, "40.72", "88.977", coin="AAVE"),
+            ],
+        )
+        # 4. Next batch: XMR fills + AAVE blinks + new AAVE limit -> EDITS the same multi-coin card!
+        await bot.notify(
+            WALLET,
+            [fill(2, 12, "6.142", "325.53", coin="XMR")],
+            [
+                ev("new", 13, "40.72", "88.975", coin="AAVE"),
+                ev("canceled", 13, "40.72", "88.975", coin="AAVE"),
+                ev("new", 14, "68.78", "88.975", coin="AAVE"),
+            ],
+        )
+        # 5. User types "zz" (message_id=30)
+        await bot._on_chat_message(
+            SimpleNamespace(effective_chat=SimpleNamespace(id=ALLOWED), effective_message=SimpleNamespace(message_id=30)),
+            None,
+        )
+        # 6. 68.78 AAVE fills -> fresh message STILL tagged Chase AAVE with cumulative Chase total!
+        await bot.notify(WALLET, [fill(3, 14, "68.78", "88.975", coin="AAVE")], [])
+
+    asyncio.run(go())
+
+    # 3 messages total (before /unmute, multi-coin card after /unmute, fresh fill card after "zz")
+    assert len(sent) == 3
+    assert len(edited) == 1 and edited[0][1] == sent[1][1]
+
+    # Multi-coin card collapsed both XMR and AAVE cleanly with no blink spam
+    multi_edit = edited[0][2]
+    assert "🔄 Chasing <b>XMR, AAVE</b>" in multi_edit
+    assert "Open Short 6.142 XMR" in multi_edit
+    assert "Sell 68.78 AAVE" in multi_edit
+    assert "325.59" not in multi_edit and "88.977" not in multi_edit
+
+    # Post-"zz" fresh message remembers the AAVE chase and shows Chase total (15.4 + 68.78 = 84.18)
+    post_zz = sent[2][2]
+    assert "🔄 Chase <b>AAVE</b>" in post_zz
+    assert "Open Short 68.78 AAVE" in post_zz
+    assert "Chase total: <b>84.18 AAVE</b>" in post_zz
+    assert "repriced 4×" in post_zz
+
+
+def test_chase_state_persists_across_restart_and_auto_prunes_after_window(tmp_path):
+    now_clock = [10_000.0]
+    bot1, sent1, _ = setup_bot(tmp_path)
+
+    async def phase1():
+        with patch("tracker.bot.time.time", side_effect=lambda: now_clock[0]):
+            await bot1.notify(
+                WALLET,
+                [fill(1, 1, "10", "100", coin="AAVE")],
+                [ev("canceled", 1, "10", "101", coin="AAVE"), ev("new", 2, "10", "100", coin="AAVE")],
+            )
+
+    asyncio.run(phase1())
+    assert bot1.storage.get_chase_state(ALLOWED, WALLET, "AAVE", now_clock[0] - LIVE_CARD_WINDOW) is not None
+
+    # Simulate restart: brand-new TrackerBot instance reading the same SQLite DB 30s later
+    now_clock[0] += 30.0
+    bot2, sent2, _ = setup_bot(tmp_path)
+
+    async def phase2():
+        with patch("tracker.bot.time.time", side_effect=lambda: now_clock[0]):
+            await bot2.notify(WALLET, [fill(2, 2, "5", "100", coin="AAVE")], [])
+
+    asyncio.run(phase2())
+    assert "🔄 Chase <b>AAVE</b>" in sent2[0][2]
+    assert "Chase total: <b>15 AAVE</b>" in sent2[0][2]
+
+    # Advance past the 3-minute rolling window -> chase state auto-prunes to 0 rows, fresh trade has no chase tag
+    now_clock[0] += LIVE_CARD_WINDOW + 10.0
+    bot3, sent3, _ = setup_bot(tmp_path)
+
+    async def phase3():
+        with patch("tracker.bot.time.time", side_effect=lambda: now_clock[0]):
+            await bot3.notify(WALLET, [fill(3, 3, "2", "100", coin="AAVE")], [])
+
+    asyncio.run(phase3())
+    assert "🔄" not in sent3[0][2] and "Chase total" not in sent3[0][2]
+    rows = bot3.storage._db.execute("SELECT COUNT(*) FROM hl_chase_state").fetchone()[0]
+    assert rows == 0
+
+
+def test_untrack_clears_stored_chase_state(tmp_path):
+    bot = make_bot(tmp_path)
+    bot.storage.track(ALLOWED, WALLET, "mk4")
+    bot.storage.save_chase_state(ALLOWED, WALLET, "AAVE", {"reprices": 3, "fills": []}, 1000.0)
+    bot.storage.untrack(ALLOWED, "mk4")
+    rows = bot.storage._db.execute("SELECT COUNT(*) FROM hl_chase_state").fetchone()[0]
+    assert rows == 0
