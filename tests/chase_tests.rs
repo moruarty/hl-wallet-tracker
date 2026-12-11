@@ -115,13 +115,15 @@ async fn chase_sequence_collapses_into_one_live_edited_message() {
 
     assert!(edited[0].text.contains("🔄 Chase <b>xyz:ANT</b>"));
     assert!(edited[0].text.contains("Open Short 94.71 xyz:ANT"));
-    assert!(edited[0].text.contains("Limit order canceled"));
+    assert!(edited[0].text.contains("xyz:ANT</b> stopped"));
+    assert!(edited[0].text.contains("94.71 xyz:ANT</b> unfilled"));
 
     let final_text = &edited.last().unwrap().text;
     assert!(final_text.contains("🔄 Chasing <b>xyz:ANT</b>"));
     assert!(final_text.contains("Open Short 138.8 xyz:ANT"));
     assert!(final_text.contains("Sell 97.95 xyz:ANT") && final_text.contains("117.86"));
     assert!(final_text.contains("repriced 5×"));
+    assert!(!final_text.contains("<u>Orders</u>"));
     assert!(!final_text.contains("142.03") && !final_text.contains("99.07"));
 }
 
@@ -635,7 +637,9 @@ async fn chase_shows_remaining_progress_and_current_position_for_opening_and_cac
 
     let first = &h.tg.all_sent()[0].text;
     assert!(first.contains("🔄 Chasing <b>AAVE</b>"));
-    assert!(first.contains("📊 Chase: <b>15.4 / 56.12 AAVE</b> filled (27%) · <b>40.72 AAVE</b> left ($3,624.08)"));
+    assert!(first.contains("<u>Chase</u>"));
+    assert!(!first.contains("<u>Orders</u>"));
+    assert!(first.contains("🔄 <b>Sell 40.72 AAVE</b> @ <b>89</b> ($3,624.08) left · 27% filled <i>(repriced 1×)</i>"));
     assert!(first.contains("<u>Current position</u>"));
     assert!(first.contains("🔴 <b>Short 15.4 AAVE</b> · <b>$1,370.69</b> · Entry <b>89.006</b> · 🟢 PnL <b>+12.34</b>"));
     assert_eq!(h.info.state_calls.lock().unwrap().len(), 1);
@@ -654,7 +658,7 @@ async fn chase_shows_remaining_progress_and_current_position_for_opening_and_cac
         .await;
     assert_eq!(h.info.state_calls.lock().unwrap().len(), 1);
     let second = &h.tg.all_edited()[0].text;
-    assert!(second.contains("<b>40.72 AAVE</b> left ($3,620.01)"));
+    assert!(second.contains("🔄 <b>Sell 40.72 AAVE</b> @ <b>88.9</b> ($3,620.01) left · 27% filled <i>(repriced 2×)</i>"));
     assert!(second.contains("🔴 <b>Short 15.4 AAVE</b>"));
 
     // New fill arrives 2s later -> forces fresh clearinghouse lookup immediately!
@@ -671,7 +675,7 @@ async fn chase_shows_remaining_progress_and_current_position_for_opening_and_cac
         .await;
     assert_eq!(h.info.state_calls.lock().unwrap().len(), 2);
     let third = &h.tg.all_edited()[1].text;
-    assert!(third.contains("📊 Chase: <b>56.12 AAVE</b> filled (100% · 0 left)"));
+    assert!(third.contains("✅ <b>AAVE</b> complete · <b>56.12 AAVE</b> filled <i>(repriced 2×)</i>"));
     assert!(third.contains("🔴 <b>Short 56.12 AAVE</b> · <b>$4,990.75</b> · Entry <b>88.93</b> · 🔴 PnL <b>-4.5</b>"));
 }
 
@@ -700,7 +704,7 @@ async fn closing_chase_shows_unfilled_on_early_cancel_and_flat_when_closed() {
         )
         .await;
     let t1 = &h.tg.all_sent()[0].text;
-    assert!(t1.contains("📊 Chase: <b>35.4 / 100 AAVE</b> filled (35%) · <b>64.6 AAVE</b> left ($5,778.47)"));
+    assert!(t1.contains("🔄 <b>Sell 64.6 AAVE</b> @ <b>89.45</b> ($5,778.47) left · 35% filled <i>(repriced 1×)</i>"));
     assert!(t1.contains("🟢 <b>Long 64.6 AAVE</b> · <b>$5,781.7</b> · Entry <b>85.5</b> · 🟢 PnL <b>+255.17</b>"));
 
     // Trader cancels the remaining 64.6 AAVE without fully closing!
@@ -708,8 +712,8 @@ async fn closing_chase_shows_unfilled_on_early_cancel_and_flat_when_closed() {
         .notify(WALLET, &[], &[ev("canceled", 2, "64.6", "89.45", "AAVE")])
         .await;
     let t2 = &h.tg.all_edited()[0].text;
-    assert!(t2.contains("❌ Limit order canceled · <b>64.6 AAVE</b> unfilled · $5,778.47"));
-    assert!(t2.contains("📊 Chase: <b>35.4 / 100 AAVE</b> filled (35%) · <b>64.6 AAVE</b> unfilled ($5,778.47)"));
+    assert!(t2.contains("❌ <b>AAVE</b> stopped · <b>64.6 AAVE</b> unfilled ($5,778.47) · 35% filled <i>(repriced 1×)</i>"));
+    assert!(!t2.contains("<u>Orders</u>"));
     assert!(t2.contains("🟢 <b>Long 64.6 AAVE</b>"));
 
     // Trader resumes and finishes closing the remaining 64.6 -> position is now Flat!
@@ -721,7 +725,7 @@ async fn closing_chase_shows_unfilled_on_early_cancel_and_flat_when_closed() {
     h.bot.notify(WALLET, &[final_close], &[]).await;
     let edits = h.tg.all_edited();
     let t4 = &edits.last().unwrap().text;
-    assert!(t4.contains("📊 Chase: <b>100 AAVE</b> filled (100% · 0 left)"));
+    assert!(t4.contains("✅ <b>AAVE</b> complete · <b>100 AAVE</b> filled <i>(repriced 2×)</i>"));
     assert!(t4.contains("<u>Current position</u>"));
     assert!(t4.contains("⚪ <b>AAVE</b>: Flat"));
 }
@@ -757,7 +761,7 @@ async fn interrupted_chase_preserves_remaining_size_notional_and_legacy_string_s
         .await;
 
     let post = &h.tg.all_sent()[1].text;
-    assert!(post.contains("📊 Chase: <b>14 / 20 AAVE</b> filled (70%) · <b>6 AAVE</b> left ($600)"));
+    assert!(post.contains("🔄 <b>Sell 6 AAVE</b> @ <b>100</b> ($600) left · 70% filled <i>(repriced 1×)</i>"));
     assert!(post.contains("🔴 <b>Short 14 AAVE</b>"));
 
     // Legacy string active_oids format from v2.0.0 still deserializes cleanly
@@ -771,9 +775,9 @@ async fn interrupted_chase_preserves_remaining_size_notional_and_legacy_string_s
     );
     assert!(legacy.has_active_limit());
     let prog = legacy
-        .format_chase_progress(&hl_wallet_tracker::formatting::CoinNames::new())
+        .format_chase_status(&hl_wallet_tracker::formatting::CoinNames::new())
         .unwrap();
-    assert!(prog.contains("0 / 12.5 AAVE") && prog.contains("12.5 AAVE</b> left"));
+    assert!(prog.contains("12.5 AAVE") && prog.contains("repriced 2×"));
 }
 
 #[tokio::test]
@@ -820,5 +824,120 @@ async fn non_chase_updates_do_not_fetch_positions_or_add_chase_sections() {
     assert!(h.info.state_calls.lock().unwrap().is_empty());
     let text = &h.tg.all_sent()[0].text;
     assert!(!text.contains("Current position"));
-    assert!(!text.contains("📊 Chase:"));
+    assert!(!text.contains("<u>Chase</u>"));
+}
+
+#[tokio::test]
+async fn multiclip_chase_collapses_all_limit_orders_into_one_line_even_when_unenriched() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = setup_chase(dir.path());
+
+    // Batch 1: start chasing AAVE with an enriched limit order
+    h.bot
+        .notify(
+            WALLET,
+            &[fill(1, 1, "50", "89.4", "AAVE")],
+            &[
+                ev("canceled", 1, "60", "89.5", "AAVE"),
+                ev("new", 2, "10", "89.3", "AAVE"),
+            ],
+        )
+        .await;
+    // Batch 2: two more resting limit orders, one missing `info` (rate-limited orderStatus) + a Stop Loss
+    let unenriched_raw = full_order_with(
+        3,
+        json!({ "coin": "AAVE", "side": "A", "sz": "10", "origSz": "10", "limitPx": "89.5" }),
+    );
+    let unenriched_ev = OrderEvent::new("new", "open", unenriched_raw, None);
+    let mut sl = stop_loss(99);
+    sl["coin"] = json!("AAVE");
+    h.bot
+        .notify(
+            WALLET,
+            &[],
+            &[
+                unenriched_ev,
+                ev("new", 4, "5", "89.4", "AAVE"),
+                make_order_event("new", sl),
+            ],
+        )
+        .await;
+
+    let text = &h.tg.all_edited()[0].text;
+    // All 3 resting limit orders (10 + 10 + 5 = 25 AAVE) collapsed into ONE chase line — no `📝` limit spam!
+    assert!(text.contains("<u>Chase</u>"));
+    assert!(text.contains("🔄 <b>Sell 25 AAVE</b> @ <b>89.4</b> ($2,235) left · 67% filled"));
+    assert!(!text.contains("📝 Limit order"));
+    assert!(!text.contains("📝 order:"));
+    // Stop Loss still appears cleanly under Orders!
+    assert!(text.contains("<u>Orders</u>") && text.contains("Stop loss"));
+}
+
+#[tokio::test]
+async fn filter_threshold_does_not_leak_ghost_orders_and_engine_reconciles_open_book() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = setup_chase(dir.path());
+    h.bot
+        .storage
+        .set_min_notional(ALLOWED, rust_decimal::Decimal::from(1000));
+
+    // Seed Engine so open_orders_snapshot is active (oid=2 is the only genuinely live order)
+    h.bot.engine.insert_test_wallet(WALLET).await;
+    *h.info.orders.lock().unwrap() = vec![full_order_with(
+        2,
+        json!({ "coin": "AAVE", "side": "A", "sz": "20", "origSz": "20", "limitPx": "100" }),
+    )];
+    h.bot.engine.on_connect(WALLET).await.unwrap();
+
+    // Batch 1: oid=1 ($2,000) canceled & replaced by oid=2 ($2,000)
+    h.bot
+        .notify(
+            WALLET,
+            &[],
+            &[
+                ev("canceled", 1, "20", "101", "AAVE"),
+                ev("new", 2, "20", "100", "AAVE"),
+            ],
+        )
+        .await;
+    assert!(h.tg.all_sent()[0].text.contains("Sell 20 AAVE"));
+
+    // Now oid=2 gets partially filled down to 5 AAVE ($500 < $1,000) and then canceled in Engine's book,
+    // while a new oid=3 ($2,500) is opened in Engine's book!
+    h.bot
+        .engine
+        .handle_message(
+            WALLET,
+            "orderUpdates",
+            &json!([
+                {
+                    "order": { "coin": "AAVE", "side": "A", "limitPx": "100", "sz": "5", "oid": 2, "timestamp": 2, "origSz": "20" },
+                    "status": "canceled",
+                    "statusTimestamp": 2
+                },
+                {
+                    "order": { "coin": "AAVE", "side": "A", "limitPx": "99", "sz": "25", "oid": 3, "timestamp": 3, "origSz": "25" },
+                    "status": "open",
+                    "statusTimestamp": 3
+                }
+            ]),
+        )
+        .await;
+
+    // Even if `/filter 1000` drops the $500 cancel of oid=2, Engine reconciliation evicts oid=2 completely!
+    h.bot
+        .notify(
+            WALLET,
+            &[fill(1, 2, "15", "100", "AAVE")],
+            &[
+                ev("canceled", 2, "5", "100", "AAVE"),
+                ev("new", 3, "25", "99", "AAVE"),
+            ],
+        )
+        .await;
+
+    let edited = &h.tg.all_edited()[0].text;
+    // Only oid=3 (25 AAVE) is left — NOT 30 AAVE (25 + ghost 5)!
+    assert!(edited.contains("🔄 <b>Sell 25 AAVE</b> @ <b>99</b> ($2,475) left"));
+    assert!(!edited.contains("30 AAVE"));
 }

@@ -176,6 +176,15 @@ impl Engine {
             .unwrap_or_default()
     }
 
+    pub async fn open_orders_snapshot(&self, addr: &str) -> Option<HashMap<i64, Value>> {
+        let guard = self.state.lock().await;
+        let st = guard.get(addr)?;
+        if !st.connected_once {
+            return None;
+        }
+        Some(st.open_orders.clone())
+    }
+
     pub async fn tracked_addresses(&self) -> HashSet<String> {
         self.streams.lock().await.keys().cloned().collect()
     }

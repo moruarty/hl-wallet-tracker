@@ -1668,10 +1668,86 @@ impl CoinChaseState {
         self.other_orders.extend(others);
     }
 
+    pub fn reconcile_open_orders(&mut self, open_orders: &HashMap<i64, Value>) {
+        self.active_limits.retain_mut(|(oid, ev)| {
+            let Some(live) = open_orders.get(oid) else {
+                return false;
+            };
+            let live_sz = live.get("sz").map(dec_val).unwrap_or(Decimal::ZERO);
+            if live_sz <= Decimal::ZERO {
+                return false;
+            }
+            if let Some(obj) = ev.order.as_object_mut() {
+                obj.insert("sz".to_string(), Value::String(live_sz.to_string()));
+                if let Some(px) = live.get("limitPx").and_then(Value::as_str) {
+                    obj.insert("limitPx".to_string(), Value::String(px.to_string()));
+                }
+            }
+            true
+        });
+        self.inherited_active_oids.retain(|oid, info| {
+            let Some(live) = open_orders.get(oid) else {
+                return false;
+            };
+            let live_sz = live.get("sz").map(dec_val).unwrap_or(Decimal::ZERO);
+            if live_sz <= Decimal::ZERO {
+                return false;
+            }
+            info.sz = live_sz;
+            if let Some(px) = live
+                .get("limitPx")
+                .map(dec_val)
+                .filter(|d| *d > Decimal::ZERO)
+            {
+                info.px = Some(px);
+            }
+            if let Some(s) = live
+                .get("side")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                info.side = Some(s.to_string());
+            }
+            true
+        });
+    }
+
+    pub fn prune_filtered_closings(&mut self, fills: &[Value], orders: &[OrderEvent]) {
+        for e in orders {
+            if e.kind == "canceled" && is_plain_limit(e) {
+                let oid = e.oid();
+                self.remove_active(oid);
+                self.inherited_active_oids.remove(&oid);
+            }
+        }
+        let mut filled_by_oid: HashMap<i64, Decimal> = HashMap::new();
+        for f in fills {
+            if let Some(oid) = f.get("oid").and_then(Value::as_i64) {
+                *filled_by_oid.entry(oid).or_insert(Decimal::ZERO) +=
+                    f.get("sz").map(dec_val).unwrap_or(Decimal::ZERO);
+            }
+        }
+        for (oid, filled_sz) in filled_by_oid {
+            if let Some(pos) = self.active_limits.iter().position(|(id, _)| *id == oid) {
+                let cur_sz = remaining_order_sz(&self.active_limits[pos].1);
+                let rem = cur_sz - filled_sz;
+                if rem <= Decimal::ZERO {
+                    self.active_limits.remove(pos);
+                } else if let Some(obj) = self.active_limits[pos].1.order.as_object_mut() {
+                    obj.insert("sz".to_string(), Value::String(rem.to_string()));
+                }
+            }
+            if let Some(cur) = self.inherited_active_oids.get_mut(&oid) {
+                cur.sz -= filled_sz;
+                if cur.sz <= Decimal::ZERO {
+                    self.inherited_active_oids.remove(&oid);
+                }
+            }
+        }
+    }
+
     pub fn format_fills(&self, coin_names: &CoinNames) -> Vec<String> {
         let mut out = Vec::new();
-        let mut show_reprices_on_total =
-            self.reprices > 0 && self.active_limits.is_empty() && self.last_canceled.is_empty();
         for g in aggregate_fills(&self.fills) {
             let mut block = format_fill(&g, coin_names);
             if let Some(prior) = self.prior_fills.get(&(g.side.clone(), g.dir.clone(), g.liq)) {
@@ -1696,10 +1772,6 @@ impl CoinChaseState {
                     if !tot_pnl.is_zero() {
                         parts.push(format_pnl(tot_pnl));
                     }
-                    if show_reprices_on_total {
-                        parts.push(format!("repriced {}×", self.reprices));
-                        show_reprices_on_total = false;
-                    }
                     block.push_str(&format!("\n      <i>{}</i>", parts.join(" · ")));
                 }
             }
@@ -1708,72 +1780,26 @@ impl CoinChaseState {
         out
     }
 
-    pub fn format_orders(&self, coin_names: &CoinNames, multi_coin: bool) -> Vec<String> {
+    pub fn format_orders(&self, coin_names: &CoinNames) -> Vec<String> {
         let mut lines = Vec::new();
-        let active: Vec<OrderEvent> = self.active_limits.iter().map(|(_, e)| e.clone()).collect();
-        if !active.is_empty() {
-            for item in group_orders(&active) {
-                let mut line = match item {
-                    OrderItem::Group(ev) => format_group(&ev, coin_names),
-                    OrderItem::Single(ev) => format_order(&ev, coin_names),
-                };
-                if self.is_chasing() {
-                    line = line.replacen("📝 New ", "📝 ", 1);
+        // Chasing coins collapse their plain limit orders into one line in `format_chase_status`,
+        // so only non-chase coins list plain limit orders individually here.
+        if !self.is_chasing() {
+            let active: Vec<OrderEvent> =
+                self.active_limits.iter().map(|(_, e)| e.clone()).collect();
+            if !active.is_empty() {
+                for item in group_orders(&active) {
+                    lines.push(match item {
+                        OrderItem::Group(ev) => format_group(&ev, coin_names),
+                        OrderItem::Single(ev) => format_order(&ev, coin_names),
+                    });
                 }
-                lines.push(line);
-            }
-            if self.reprices > 0 {
-                if let Some(last) = lines.last_mut() {
-                    last.push_str(&format!(" <i>(repriced {}×)</i>", self.reprices));
-                }
-            }
-        } else if !self.last_canceled.is_empty() {
-            let canceled_all: Vec<OrderEvent> = self
-                .last_canceled
-                .iter()
-                .flat_map(|(_, evs)| evs.iter().cloned())
-                .collect();
-            if self.reprices > 0 {
-                if !self.fills.is_empty() {
-                    let lbl = if multi_coin {
-                        format!("{} limit", html_escape(coin_names.resolve(&self.coin)))
-                    } else {
-                        "Limit order".to_string()
-                    };
-                    let mut canceled_sz = Decimal::ZERO;
-                    let mut canceled_notional = Decimal::ZERO;
-                    for e in &canceled_all {
-                        let sz = remaining_order_sz(e);
-                        canceled_sz += sz;
-                        if let Some(px) = order_limit_px(e) {
-                            canceled_notional += sz * px;
-                        }
-                    }
-                    if canceled_sz > Decimal::ZERO {
-                        let coin_lbl = html_escape(coin_names.resolve(&self.coin));
-                        let not_part = if canceled_notional > Decimal::ZERO {
-                            format!(" · ${}", num(canceled_notional, Some(2)))
-                        } else {
-                            String::new()
-                        };
-                        lines.push(format!(
-                            "❌ {lbl} canceled · <b>{} {coin_lbl}</b> unfilled{not_part} <i>(repriced {}×)</i>",
-                            num(canceled_sz, None),
-                            self.reprices
-                        ));
-                    } else {
-                        lines.push(format!("❌ {lbl} canceled <i>(repriced {}×)</i>", self.reprices));
-                    }
-                } else {
-                    for e in &canceled_all {
-                        lines.push(format!(
-                            "{} <i>(repriced {}×)</i>",
-                            format_order(e, coin_names),
-                            self.reprices
-                        ));
-                    }
-                }
-            } else {
+            } else if !self.last_canceled.is_empty() {
+                let canceled_all: Vec<OrderEvent> = self
+                    .last_canceled
+                    .iter()
+                    .flat_map(|(_, evs)| evs.iter().cloned())
+                    .collect();
                 for item in group_orders(&canceled_all) {
                     lines.push(match item {
                         OrderItem::Group(ev) => format_group(&ev, coin_names),
@@ -1794,7 +1820,7 @@ impl CoinChaseState {
         lines
     }
 
-    pub fn format_chase_progress(&self, coin_names: &CoinNames) -> Option<String> {
+    pub fn format_chase_status(&self, coin_names: &CoinNames) -> Option<String> {
         if !self.is_chasing() {
             return None;
         }
@@ -1848,27 +1874,35 @@ impl CoinChaseState {
         }
 
         let coin_lbl = html_escape(coin_names.resolve(&self.coin));
+        let rep = if self.reprices > 0 {
+            format!(" <i>(repriced {}×)</i>", self.reprices)
+        } else {
+            String::new()
+        };
+
         if active_rem_sz > Decimal::ZERO {
-            let total = filled_sz + active_rem_sz;
-            let not_part = if active_rem_notional > Decimal::ZERO {
-                format!(" (${})", num(active_rem_notional, Some(2)))
+            let head = match chase_side {
+                Some(s) => format!("<b>{} {} {coin_lbl}</b>", side_word(s), num(active_rem_sz, None)),
+                None => format!("<b>{} {coin_lbl}</b>", num(active_rem_sz, None)),
+            };
+            let px_part = if active_rem_notional > Decimal::ZERO {
+                let avg_px = active_rem_notional / active_rem_sz;
+                format!(
+                    " @ <b>{}</b> (${})",
+                    price_fmt(avg_px),
+                    num(active_rem_notional, Some(2))
+                )
             } else {
                 String::new()
             };
             if filled_sz > Decimal::ZERO {
-                let pct = ((filled_sz * Decimal::from(100)) / total).round_dp(0);
-                return Some(format!(
-                    "📊 Chase: <b>{} / {} {coin_lbl}</b> filled ({pct}%) · <b>{} {coin_lbl}</b> left{not_part}",
-                    num(filled_sz, None),
-                    num(total, None),
-                    num(active_rem_sz, None),
-                ));
+                let total = filled_sz + active_rem_sz;
+                let pct = ((filled_sz * Decimal::from(100)) / total)
+                    .round_dp(0)
+                    .clamp(Decimal::ONE, Decimal::from(99));
+                return Some(format!("🔄 {head}{px_part} left · {pct}% filled{rep}"));
             }
-            return Some(format!(
-                "📊 Chase: <b>0 / {} {coin_lbl}</b> filled · <b>{} {coin_lbl}</b> left{not_part}",
-                num(total, None),
-                num(active_rem_sz, None),
-            ));
+            return Some(format!("🔄 {head}{px_part}{rep}"));
         }
 
         let mut canceled_rem_sz = Decimal::ZERO;
@@ -1886,31 +1920,40 @@ impl CoinChaseState {
         }
 
         if canceled_rem_sz > Decimal::ZERO {
-            let total = filled_sz + canceled_rem_sz;
             let not_part = if canceled_rem_notional > Decimal::ZERO {
                 format!(" (${})", num(canceled_rem_notional, Some(2)))
             } else {
                 String::new()
             };
             if filled_sz > Decimal::ZERO {
-                let pct = ((filled_sz * Decimal::from(100)) / total).round_dp(0);
+                let total = filled_sz + canceled_rem_sz;
+                let pct = ((filled_sz * Decimal::from(100)) / total)
+                    .round_dp(0)
+                    .clamp(Decimal::ONE, Decimal::from(99));
                 return Some(format!(
-                    "📊 Chase: <b>{} / {} {coin_lbl}</b> filled ({pct}%) · <b>{} {coin_lbl}</b> unfilled{not_part}",
-                    num(filled_sz, None),
-                    num(total, None),
+                    "❌ <b>{coin_lbl}</b> stopped · <b>{} {coin_lbl}</b> unfilled{not_part} · {pct}% filled{rep}",
                     num(canceled_rem_sz, None),
                 ));
             }
-            return Some(format!(
-                "📊 Chase: <b>0 / {} {coin_lbl}</b> filled · <b>{} {coin_lbl}</b> unfilled{not_part}",
-                num(total, None),
-                num(canceled_rem_sz, None),
-            ));
+            let head = match chase_side {
+                Some(s) => format!(
+                    "<b>{} {} {coin_lbl}</b>",
+                    side_word(s),
+                    num(canceled_rem_sz, None)
+                ),
+                None => format!("<b>{} {coin_lbl}</b>", num(canceled_rem_sz, None)),
+            };
+            let avg_px = if canceled_rem_notional > Decimal::ZERO {
+                format!(" @ <b>{}</b>", price_fmt(canceled_rem_notional / canceled_rem_sz))
+            } else {
+                String::new()
+            };
+            return Some(format!("❌ {head}{avg_px}{not_part} canceled{rep}"));
         }
 
         if filled_sz > Decimal::ZERO {
             return Some(format!(
-                "📊 Chase: <b>{} {coin_lbl}</b> filled (100% · 0 left)",
+                "✅ <b>{coin_lbl}</b> complete · <b>{} {coin_lbl}</b> filled{rep}",
                 num(filled_sz, None),
             ));
         }
@@ -1946,6 +1989,7 @@ impl LiveCard {
         fills: &[Value],
         orders: &[OrderEvent],
         saved_sessions: Option<&HashMap<String, Value>>,
+        live_open_orders: Option<&HashMap<i64, Value>>,
     ) -> HashMap<String, CoinChaseState> {
         let mut fills_by_coin: HashMap<String, Vec<Value>> = HashMap::new();
         let mut orders_by_coin: HashMap<String, Vec<OrderEvent>> = HashMap::new();
@@ -1983,6 +2027,9 @@ impl LiveCard {
             let cf = fills_by_coin.get(&c).map(Vec::as_slice).unwrap_or(&[]);
             let co = orders_by_coin.get(&c).map(Vec::as_slice).unwrap_or(&[]);
             cs.apply(cf, co);
+            if let Some(open) = live_open_orders {
+                cs.reconcile_open_orders(open);
+            }
             if cs.is_chasing() {
                 chased.insert(c.clone(), cs.clone());
             }
@@ -1996,7 +2043,37 @@ impl LiveCard {
                 self.coins.push((c, cs));
             }
         }
+        if let Some(open) = live_open_orders {
+            for (c, cs) in &mut self.coins {
+                if !chased.contains_key(c) {
+                    cs.reconcile_open_orders(open);
+                    if cs.is_chasing() {
+                        chased.insert(c.clone(), cs.clone());
+                    }
+                }
+            }
+            self.coins.retain(|(_, cs)| !cs.is_empty());
+        }
         chased
+    }
+
+    pub fn prune_filtered_closings(&mut self, fills: &[Value], orders: &[OrderEvent]) {
+        for (c, cs) in &mut self.coins {
+            let cf: Vec<Value> = fills
+                .iter()
+                .filter(|f| f.get("coin").and_then(Value::as_str) == Some(c.as_str()))
+                .cloned()
+                .collect();
+            let co: Vec<OrderEvent> = orders
+                .iter()
+                .filter(|e| e.coin() == c.as_str())
+                .cloned()
+                .collect();
+            if !cf.is_empty() || !co.is_empty() {
+                cs.prune_filtered_closings(&cf, &co);
+            }
+        }
+        self.coins.retain(|(_, cs)| !cs.is_empty());
     }
 
     pub fn has_any_chase(&self) -> bool {
@@ -2049,25 +2126,26 @@ impl LiveCard {
             lines.extend(fill_lines);
         }
 
-        let multi = self.coins.len() > 1;
+        let chase_lines: Vec<String> = self
+            .coins
+            .iter()
+            .filter_map(|(_, cs)| cs.format_chase_status(coin_names))
+            .collect();
+        if !chase_lines.is_empty() {
+            lines.push(String::new());
+            lines.push("<u>Chase</u>".to_string());
+            lines.extend(chase_lines);
+        }
+
         let order_lines: Vec<String> = self
             .coins
             .iter()
-            .flat_map(|(_, cs)| cs.format_orders(coin_names, multi))
-            .collect();
-        let progress_lines: Vec<String> = self
-            .coins
-            .iter()
-            .filter_map(|(_, cs)| cs.format_chase_progress(coin_names))
+            .flat_map(|(_, cs)| cs.format_orders(coin_names))
             .collect();
         if !order_lines.is_empty() {
             lines.push(String::new());
             lines.push("<u>Orders</u>".to_string());
             lines.extend(order_lines);
-            lines.extend(progress_lines);
-        } else if !progress_lines.is_empty() {
-            lines.push(String::new());
-            lines.extend(progress_lines);
         }
 
         if let Some(pos_ctx) = positions {

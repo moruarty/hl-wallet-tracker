@@ -22,8 +22,8 @@ use crate::engine::{Engine, OrderEvent};
 use crate::formatting::{
     binance_link, extract_positions, filter_binance_trades, filter_hl_events,
     format_binance_positions, format_binance_update, format_open_orders, format_order_details,
-    format_positions, format_update, html_escape, infer_position_from_fills, num, short_addr,
-    wallet_link, CoinNames, LiveCard, PositionContext, PositionSnapshot,
+    format_positions, format_update, html_escape, infer_position_from_fills, is_hl_coin_muted,
+    num, short_addr, wallet_link, CoinNames, LiveCard, PositionContext, PositionSnapshot,
 };
 use crate::hyperliquid::{BoxFuture, HyperliquidInfo, InfoClient};
 use crate::storage::{Storage, TrackedWallet};
@@ -613,6 +613,7 @@ impl TrackerBot {
         }
 
         let coin_names = self.coin_names.read().await.clone();
+        let live_open = self.engine.open_orders_snapshot(address).await;
         let mut fetched_positions: Option<Option<PositionContext>> = None;
 
         for w in self.storage.all() {
@@ -684,7 +685,53 @@ impl TrackerBot {
                 } else {
                     LiveCard::new()
                 };
-                let chased = card.apply(&chat_fills, &chat_orders, Some(&saved_sessions));
+                let mut chased = card.apply(
+                    &chat_fills,
+                    &chat_orders,
+                    Some(&saved_sessions),
+                    live_open.as_ref(),
+                );
+                if live_open.is_none() && min_usd > Decimal::ZERO {
+                    let kept_tids: HashSet<i64> = chat_fills
+                        .iter()
+                        .filter_map(|f| f.get("tid").and_then(Value::as_i64))
+                        .collect();
+                    let kept_cancel_oids: HashSet<i64> = chat_orders
+                        .iter()
+                        .filter(|e| e.kind == "canceled")
+                        .map(OrderEvent::oid)
+                        .collect();
+                    let dropped_fills: Vec<Value> = fills
+                        .iter()
+                        .filter(|f| {
+                            let coin = f.get("coin").and_then(Value::as_str).unwrap_or("");
+                            !is_hl_coin_muted(coin, &coin_names, &muted)
+                                && !f
+                                    .get("tid")
+                                    .and_then(Value::as_i64)
+                                    .map(|t| kept_tids.contains(&t))
+                                    .unwrap_or(false)
+                        })
+                        .cloned()
+                        .collect();
+                    let dropped_cancels: Vec<OrderEvent> = orders
+                        .iter()
+                        .filter(|e| {
+                            e.kind == "canceled"
+                                && !is_hl_coin_muted(e.coin(), &coin_names, &muted)
+                                && !kept_cancel_oids.contains(&e.oid())
+                        })
+                        .cloned()
+                        .collect();
+                    if !dropped_fills.is_empty() || !dropped_cancels.is_empty() {
+                        card.prune_filtered_closings(&dropped_fills, &dropped_cancels);
+                        for (c, cs) in &card.coins {
+                            if cs.is_chasing() {
+                                chased.insert(c.clone(), cs.clone());
+                            }
+                        }
+                    }
+                }
                 for (c, cs) in &chased {
                     self.storage.save_chase_state(
                         w.chat_id,
@@ -727,7 +774,12 @@ impl TrackerBot {
                         }
                         // Edit failed (e.g. deleted); start fresh with just this batch.
                         card = LiveCard::new();
-                        card.apply(&chat_fills, &chat_orders, Some(&saved_sessions));
+                        card.apply(
+                            &chat_fills,
+                            &chat_orders,
+                            Some(&saved_sessions),
+                            live_open.as_ref(),
+                        );
                         if card.is_empty() {
                             continue;
                         }
