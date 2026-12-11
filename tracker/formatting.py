@@ -2,7 +2,7 @@
 import html
 import re
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation, localcontext
 
 from .binance import PROFILE_URL as BINANCE_PROFILE_URL, base_asset, direction as binance_direction
@@ -517,3 +517,136 @@ def filter_binance_trades(trades: list[dict], muted: set[str], min_notional: Dec
             continue
         out.append(t)
     return out
+
+
+def _is_plain_limit(e: OrderEvent) -> bool:
+    """True for non-trigger limit orders (including reduce-only), False for TP/SL/triggers."""
+    info = e.info or {}
+    ot = info.get("orderType", "")
+    return not info.get("isTrigger") and "Take Profit" not in ot and "Stop" not in ot
+
+
+@dataclass
+class LiveCard:
+    """In-place live activity card for one (chat, wallet, coin), collapsing chase order reprices."""
+    coin: str
+    message_id: int = 0
+    updated_at: float = 0.0
+    fills: list[dict] = field(default_factory=list)
+    active_limits: dict[int, OrderEvent] = field(default_factory=dict)
+    last_canceled: dict[str, list[OrderEvent]] = field(default_factory=dict)  # side -> canceled plain limits
+    recent_canceled_sides: set[str] = field(default_factory=set)
+    other_orders: list[OrderEvent] = field(default_factory=list)  # triggers, rejections, etc.
+    reprices: int = 0
+
+    def is_empty(self) -> bool:
+        return not (self.fills or self.active_limits or self.last_canceled or self.other_orders)
+
+    def apply(self, fills: list[dict], orders: list[OrderEvent]) -> None:
+        if fills:
+            self.fills.extend(fills)
+            filled_by_oid: dict[int, Decimal] = defaultdict(Decimal)
+            for f in fills:
+                if f.get("oid") is not None:
+                    filled_by_oid[f["oid"]] += Decimal(f["sz"])
+            for oid, filled_sz in filled_by_oid.items():
+                ev = self.active_limits.get(oid)
+                if ev is None:
+                    continue
+                rem = Decimal(ev.order["sz"]) - filled_sz
+                if rem <= 0:
+                    del self.active_limits[oid]
+                else:
+                    updated_order = dict(ev.order, sz=str(rem))
+                    self.active_limits[oid] = OrderEvent(ev.kind, ev.status, updated_order, ev.info)
+
+        # Plain limit orders placed AND canceled within the same 5s batch are chase blinks.
+        new_plain_oids = {e.order["oid"] for e in orders if e.kind == "new" and _is_plain_limit(e)}
+        canceled_plain_oids = {e.order["oid"] for e in orders if e.kind == "canceled" and _is_plain_limit(e)}
+        blink_oids = new_plain_oids & canceled_plain_oids
+        if blink_oids:
+            self.reprices += len(blink_oids)
+
+        plain_cancels = [
+            e for e in orders
+            if e.kind == "canceled" and _is_plain_limit(e) and e.order["oid"] not in blink_oids
+        ]
+        plain_news = [
+            e for e in orders
+            if e.kind == "new" and _is_plain_limit(e) and e.order["oid"] not in blink_oids
+        ]
+        others = [e for e in orders if not (_is_plain_limit(e) and e.kind in ("new", "canceled"))]
+
+        new_sides_in_batch = {e.order["side"] for e in plain_news}
+
+        for e in plain_cancels:
+            oid = e.order["oid"]
+            side = e.order["side"]
+            self.active_limits.pop(oid, None)
+            if side in new_sides_in_batch or any(ev.order["side"] == side for ev in self.active_limits.values()):
+                self.reprices += 1
+                self.last_canceled.pop(side, None)
+            else:
+                self.recent_canceled_sides.add(side)
+                if self.reprices > 0:
+                    self.last_canceled[side] = [e]
+                else:
+                    self.last_canceled.setdefault(side, []).append(e)
+
+        for e in plain_news:
+            oid = e.order["oid"]
+            side = e.order["side"]
+            if side in self.recent_canceled_sides:
+                self.recent_canceled_sides.discard(side)
+                prev = self.last_canceled.pop(side, [])
+                self.reprices += max(len(prev), 1)
+            self.active_limits[oid] = OrderEvent(e.kind, e.status, dict(e.order), e.info)
+
+        self.other_orders.extend(others)
+
+    def format(self, label: str, address: str, coin_name) -> list[str]:
+        header = wallet_link(label, address)
+        if self.reprices > 0:
+            verb = "Chasing" if self.active_limits else "Chase"
+            header += f" · 🔄 {verb} <b>{html.escape(coin_name(self.coin))}</b>"
+        lines = [header]
+        agg = _aggregate_fills(self.fills)
+        if agg:
+            lines.append("")
+            lines.extend(format_fill(g, coin_name) for g in agg)
+
+        order_lines: list[str] = []
+        active = list(self.active_limits.values())
+        if active:
+            for item in group_orders(active):
+                line = format_group(item, coin_name) if isinstance(item, OrderGroup) else format_order(item, coin_name)
+                if self.reprices > 0:
+                    line = line.replace("📝 New ", "📝 ", 1)
+                order_lines.append(line)
+            if self.reprices > 0:
+                order_lines[-1] += f" <i>(repriced {self.reprices}×)</i>"
+        elif self.last_canceled:
+            canceled_all = [e for events in self.last_canceled.values() for e in events]
+            if self.reprices > 0:
+                if agg:
+                    order_lines.append(f"❌ Limit order canceled <i>(repriced {self.reprices}×)</i>")
+                else:
+                    for e in canceled_all:
+                        order_lines.append(format_order(e, coin_name) + f" <i>(repriced {self.reprices}×)</i>")
+            else:
+                for item in group_orders(canceled_all):
+                    order_lines.append(
+                        format_group(item, coin_name) if isinstance(item, OrderGroup) else format_order(item, coin_name)
+                    )
+
+        if self.other_orders:
+            for item in group_orders(self.other_orders):
+                order_lines.append(
+                    format_group(item, coin_name) if isinstance(item, OrderGroup) else format_order(item, coin_name)
+                )
+
+        if order_lines:
+            lines.append("")
+            lines.append("<u>Orders</u>")
+            lines.extend(order_lines)
+        return split_message(lines)

@@ -11,14 +11,14 @@ from decimal import Decimal, InvalidOperation
 
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Update
 from telegram.constants import ParseMode
-from telegram.error import Forbidden, RetryAfter, TelegramError
-from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, filters
+from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 from .binance import BinanceClient, BinanceError, BinancePoller, latency_summary, load_positions, now_ms
 from .config import Config
 from .engine import Engine, OrderEvent
 from .formatting import (
-    CoinNames, binance_link, filter_binance_trades, filter_hl_events, format_binance_positions,
+    CoinNames, LiveCard, binance_link, filter_binance_trades, filter_hl_events, format_binance_positions,
     format_binance_update, format_open_orders, format_order_details, format_positions,
     format_update, num, short_addr, wallet_link,
 )
@@ -35,6 +35,7 @@ MAX_BINANCE_TRADERS = 20  # each one is a request per check, and Binance answers
 SHOW_ALL_PREFIX = "all:"
 MAX_SAVED_LISTS = 200  # "Show all" lists kept in memory; older buttons stop working
 BINANCE_POSITIONS_CACHE_TTL = 30.0  # seconds; avoids duplicate scrapes when requested back-to-back
+LIVE_CARD_WINDOW = 180.0  # seconds; rolling window to edit the latest message in place during a chase/TWAP
 
 HELP = (
     "<b>Hyperliquid wallet tracker</b>\n"
@@ -69,6 +70,8 @@ class TrackerBot:
         self.binance_poller = BinancePoller(self.binance, self.notify_binance, self.storage, cfg.binance_poll_interval)
         self._binance_pos_cache: dict[str, tuple[float, list[dict], dict, int]] = {}
         self._binance_pos_inflight: dict[str, tuple[asyncio.Task, list, list[str]]] = {}
+        self._last_msg_id: dict[int, int] = {}
+        self._live_cards: dict[tuple[int, str, str], LiveCard] = {}
         self.app = (
             Application.builder()
             .token(cfg.bot_token)
@@ -91,6 +94,8 @@ class TrackerBot:
         self.app.add_handler(CommandHandler("chatid", self.cmd_chatid))
         # block=False: a long list shouldn't hold up commands while it sends.
         self.app.add_handler(CallbackQueryHandler(self.on_show_all, pattern=f"^{SHOW_ALL_PREFIX}", block=False))
+        # Track the latest message ID in each chat so live chase cards only edit when nothing followed them.
+        self.app.add_handler(MessageHandler(filters.ALL, self._on_chat_message), group=1)
 
     def run(self) -> None:
         self.app.run_polling(allowed_updates=[Update.MESSAGE, Update.CHANNEL_POST, Update.CALLBACK_QUERY])
@@ -139,7 +144,22 @@ class TrackerBot:
         await self.engine.sync({w.address for w in self.storage.all()})
 
     # ---- notifications -------------------------------------------------
+    def _note_message(self, chat_id: int, message_id) -> None:
+        if isinstance(message_id, int):
+            self._last_msg_id[chat_id] = max(self._last_msg_id.get(chat_id, 0), message_id)
+
+    async def _on_chat_message(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        msg = update.effective_message
+        chat = update.effective_chat
+        if msg is not None and chat is not None:
+            self._note_message(chat.id, msg.message_id)
+
     async def notify(self, address: str, fills: list[dict], orders: list[OrderEvent]) -> None:
+        now = time.monotonic()
+        if len(self._live_cards) > 100:
+            self._live_cards = {
+                k: c for k, c in self._live_cards.items() if now - c.updated_at <= LIVE_CARD_WINDOW
+            }
         for w in self.storage.all():
             if w.address != address or w.chat_id not in self.cfg.allowed_chat_ids:
                 continue
@@ -148,8 +168,47 @@ class TrackerBot:
             chat_fills, chat_orders = filter_hl_events(fills, orders, self.coin_names, muted, min_usd)
             if not chat_fills and not chat_orders:
                 continue
-            pages = format_update(w.label, address, chat_fills, chat_orders, self.coin_names)
+
             details = format_order_details(w.label, address, chat_orders, self.coin_names)
+            coins = {f["coin"] for f in chat_fills} | {e.order["coin"] for e in chat_orders}
+
+            if len(coins) == 1 and not details:
+                coin = next(iter(coins))
+                key = (w.chat_id, address, coin)
+                existing = self._live_cards.get(key)
+                can_edit = (
+                    existing is not None
+                    and existing.message_id > 0
+                    and existing.message_id == self._last_msg_id.get(w.chat_id)
+                    and now - existing.updated_at <= LIVE_CARD_WINDOW
+                )
+                card = existing if can_edit else LiveCard(coin=coin)
+                card.apply(chat_fills, chat_orders)
+                if card.is_empty():
+                    continue
+                pages = card.format(w.label, address, self.coin_names)
+                if len(pages) == 1:
+                    if can_edit:
+                        if await self._edit_message(w.chat_id, card.message_id, pages[0]):
+                            card.updated_at = now
+                            continue
+                        # Edit failed (e.g. message was deleted); start fresh with just this batch.
+                        card = LiveCard(coin=coin)
+                        card.apply(chat_fills, chat_orders)
+                        if card.is_empty():
+                            continue
+                        pages = card.format(w.label, address, self.coin_names)
+                    sent = await self._send(w.chat_id, pages[0], reply_markup=None)
+                    msg_id = getattr(sent, "message_id", None)
+                    if isinstance(msg_id, int):
+                        card.message_id = msg_id
+                        card.updated_at = now
+                        self._live_cards[key] = card
+                        self._note_message(w.chat_id, msg_id)
+                    continue
+                self._live_cards.pop(key, None)
+
+            pages = format_update(w.label, address, chat_fills, chat_orders, self.coin_names)
             button = self._show_all_button(w.chat_id, details) if details else None
             for i, text in enumerate(pages):
                 await self._send(w.chat_id, text, reply_markup=button if i == len(pages) - 1 else None)
@@ -191,15 +250,16 @@ class TrackerBot:
         for page in saved[1]:
             await self._send(chat_id, page)
 
-    async def _send(self, chat_id: int, text: str, attempts: int = 3, reply_markup=None) -> None:
+    async def _send(self, chat_id: int, text: str, attempts: int = 3, reply_markup=None):
         failures = 0
         while failures < attempts:
             try:
-                await self.app.bot.send_message(
+                sent = await self.app.bot.send_message(
                     chat_id, text, parse_mode=ParseMode.HTML,
                     link_preview_options=LinkPreviewOptions(is_disabled=True), reply_markup=reply_markup,
                 )
-                return
+                self._note_message(chat_id, getattr(sent, "message_id", None))
+                return sent
             except RetryAfter as e:
                 # Flood control isn't a failure: wait as told and keep the update.
                 wait = e.retry_after
@@ -208,18 +268,51 @@ class TrackerBot:
                 await asyncio.sleep(seconds + 0.5)
             except Forbidden:
                 log.warning("Bot can't post in chat %s (removed or blocked)", chat_id)
-                return
+                return None
             except TelegramError:
                 failures += 1
                 log.exception("Failed to send to chat %s (attempt %d/%d)", chat_id, failures, attempts)
                 await asyncio.sleep(1)
+        return None
+
+    async def _edit_message(self, chat_id: int, message_id: int, text: str, attempts: int = 3) -> bool:
+        failures = 0
+        while failures < attempts:
+            try:
+                await self.app.bot.edit_message_text(
+                    text, chat_id=chat_id, message_id=message_id, parse_mode=ParseMode.HTML,
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
+                return True
+            except RetryAfter as e:
+                wait = e.retry_after
+                seconds = wait.total_seconds() if hasattr(wait, "total_seconds") else float(wait)
+                log.warning("Telegram flood control editing chat %s; waiting %.0fs", chat_id, seconds)
+                await asyncio.sleep(seconds + 0.5)
+            except BadRequest as e:
+                if "message is not modified" in str(e).lower():
+                    return True
+                log.info("Could not edit message %s in chat %s (%s); sending fresh", message_id, chat_id, e)
+                return False
+            except Forbidden:
+                log.warning("Bot can't edit in chat %s (removed or blocked)", chat_id)
+                return False
+            except TelegramError:
+                failures += 1
+                log.exception("Failed to edit message %s in chat %s (attempt %d/%d)",
+                              message_id, chat_id, failures, attempts)
+                await asyncio.sleep(1)
+        return False
 
     # ---- commands --------------------------------------------------------
     async def _reply(self, update: Update, text: str, reply_markup=None):
-        return await update.effective_message.reply_text(
+        sent = await update.effective_message.reply_text(
             text, parse_mode=ParseMode.HTML, link_preview_options=LinkPreviewOptions(is_disabled=True),
             reply_markup=reply_markup,
         )
+        if update.effective_chat is not None:
+            self._note_message(update.effective_chat.id, getattr(sent, "message_id", None))
+        return sent
 
     @staticmethod
     async def _edit_status(msg, text: str) -> None:
